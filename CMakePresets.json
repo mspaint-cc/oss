@@ -6,8 +6,8 @@
       "hidden": true,
       "generator": "Ninja",
       "cacheVariables": {
-        "CMAKE_C_COMPILER": "clang.exe",
-        "CMAKE_CXX_COMPILER": "clang++.exe",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
         "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
