@@ -39,6 +39,12 @@ Copy a template into `projects/` and rename the folder; the next configure picks
 | `templates/dotnet` | `projects/MyApp` |
 | `templates/node` | `projects/my-package` |
 
+## Releases
+
+Push a tag named `<project>-v<version>`, such as `fae-v0.1.0`, to build that project for Linux, Windows and macOS and
+publish the archives with their checksums. A new project is releasable once it has `install(... COMPONENT <name>)` and
+its name is in the Package step of [build.yml](.github/workflows/build.yml).
+
 ## Fae
 
 ```sh

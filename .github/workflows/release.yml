@@ -1,0 +1,52 @@
+name: release
+
+# A tag `<project>-v<version>` releases that project.
+on:
+  push:
+    tags: ['*-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          project=${TAG%-v*}
+          shopt -s nullglob
+          cd packages
+          files=()
+          for file in "$project"-*; do
+            versioned=$TAG${file#"$project"}
+            mv "$file" "$versioned"
+            files+=("$versioned")
+          done
+          if [ ${#files[@]} -ne 3 ]; then
+            echo "::error::expected one package of '$project' per platform, found ${#files[@]}"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat > ../notes.md <<'NOTES'
+          Linux builds need glibc 2.39 or newer. macOS builds are for Apple silicon on macOS 14 or newer and are not
+          signed: clear the download flag with `xattr -d com.apple.quarantine <file>`.
+          GPU runtimes (ROCm or CUDA) are not included; checkpoints are not included either.
+          NOTES
+          gh release create "$TAG" "${files[@]}" SHA256SUMS --verify-tag --title "$TAG" --notes-file ../notes.md --generate-notes

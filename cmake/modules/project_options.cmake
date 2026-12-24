@@ -15,6 +15,10 @@ option(DEBUG_INFORMATION_EXTENSIVE "Emit extensive debug information." ON)
 option(DEBUG_NO_INLINING "Disable function inlining for Debug builds." ON)
 
 if (WIN32)
-    # The release dynamic CRT matches the Windows ASan runtime.
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+    # Always the release CRT: it matches the Windows ASan runtime, which also needs it dynamic.
+    if (STATIC_CRT AND NOT ENABLE_ASAN)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    else ()
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+    endif ()
 endif ()

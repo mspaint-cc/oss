@@ -5,6 +5,7 @@ on:
     branches: [main, dev]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -17,7 +18,7 @@ jobs:
         include:
           - { name: linux-x64, os: ubuntu-latest, flags: -DWARNINGS_AS_ERRORS=OFF }
           - { name: windows-x64, os: windows-latest, flags: "" }
-          - { name: macos-arm64, os: macos-latest, flags: -DWARNINGS_AS_ERRORS=OFF }
+          - { name: macos-arm64, os: macos-latest, flags: -DWARNINGS_AS_ERRORS=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     env:
@@ -59,13 +60,25 @@ jobs:
       - name: Test
         run: ctest --preset Release
 
+      # One archive per installable component; archives keep the executable bit that artifacts drop.
       - name: Package
+        shell: bash
         run: |
-          cmake --install bin/release/intermediates --prefix dist --component ctensor
-          cmake --install bin/release/intermediates --prefix dist --component fae
+          for component in fae ctensor; do
+            cmake --install bin/release/intermediates --prefix "stage/$component" --component "$component"
+          done
+          mkdir dist
+          cd stage
+          for component in *; do
+            if [ "$RUNNER_OS" = Windows ]; then
+              (cd "$component" && cmake -E tar cf "../../dist/$component-${{ matrix.name }}.zip" --format=zip -- *)
+            else
+              (cd "$component" && cmake -E tar czf "../../dist/$component-${{ matrix.name }}.tar.gz" -- *)
+            fi
+          done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: fae-${{ matrix.name }}
+          name: ${{ matrix.name }}
           path: dist
           if-no-files-found: error
