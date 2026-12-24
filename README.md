@@ -27,6 +27,18 @@ with macOS.
 Each folder under `projects/` is one project: `libfoo` builds static library `foo`, `sofoo` a shared library, and any
 other name an executable. See [cmake/languages](cmake/languages/README.md).
 
+## Starting a project
+
+Copy a template into `projects/` and rename the folder; the next configure picks it up.
+
+| Template | Destination |
+| --- | --- |
+| `templates/native/libtemplate` | `projects/libfoo` (static library) |
+| `templates/native/sotemplate` | `projects/sofoo` (shared library) |
+| `templates/native/template` | `projects/foo` (executable) |
+| `templates/dotnet` | `projects/MyApp` |
+| `templates/node` | `projects/my-package` |
+
 ## Fae
 
 ```sh
