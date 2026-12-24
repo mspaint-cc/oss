@@ -92,7 +92,7 @@ TEST_CASE("Process reports when a child has exited", "[core]") {
     process.Start("cmd.exe", {"/c", "exit", "0"});
 #else
     Dottik::Core::Process process;
-    process.Start("/bin/true", {});
+    process.Start("true", {});
 #endif
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     REQUIRE_FALSE(process.Running());
