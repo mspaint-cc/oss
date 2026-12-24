@@ -1,0 +1,23 @@
+/.idea
+/.vs
+/bin
+/out
+/artifacts
+/cmake-build-*
+/CMakeUserPresets.json
+*.user
+/.cache
+/.cmake
+/build
+/build-*
+
+# Project-local build output from non-CMake languages
+bin/
+obj/
+dist/
+node_modules/
+*.tsbuildinfo
+__pycache__/
+
+.env
+*.snm

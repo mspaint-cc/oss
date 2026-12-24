@@ -1,0 +1,148 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "_base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang.exe",
+        "CMAKE_CXX_COMPILER": "clang++.exe",
+        "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "Debug",
+      "displayName": "Debug",
+      "description": "Dev / Debug build",
+      "inherits": "_base",
+      "binaryDir": "${sourceDir}/bin/debug/intermediates",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "${sourceDir}/bin/debug",
+        "CMAKE_LIBRARY_OUTPUT_DIRECTORY": "${sourceDir}/bin/debug",
+        "CMAKE_ARCHIVE_OUTPUT_DIRECTORY": "${sourceDir}/bin/debug/intermediates"
+      }
+    },
+    {
+      "name": "RelWithDebInfo",
+      "displayName": "RelWithDebInfo",
+      "description": "Optimized build that stays debuggable",
+      "inherits": "_base",
+      "binaryDir": "${sourceDir}/bin/releasepdb/intermediates",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "${sourceDir}/bin/releasepdb",
+        "CMAKE_LIBRARY_OUTPUT_DIRECTORY": "${sourceDir}/bin/releasepdb",
+        "CMAKE_ARCHIVE_OUTPUT_DIRECTORY": "${sourceDir}/bin/releasepdb/intermediates"
+      }
+    },
+    {
+      "name": "Release",
+      "displayName": "Release",
+      "description": "Release build",
+      "inherits": "_base",
+      "binaryDir": "${sourceDir}/bin/release/intermediates",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "${sourceDir}/bin/release",
+        "CMAKE_LIBRARY_OUTPUT_DIRECTORY": "${sourceDir}/bin/release",
+        "CMAKE_ARCHIVE_OUTPUT_DIRECTORY": "${sourceDir}/bin/release/intermediates",
+        "USE_LTO": "ON"
+      }
+    },
+    {
+      "name": "Debug-ASan",
+      "displayName": "Debug (ASan)",
+      "description": "Debug build with AddressSanitizer",
+      "inherits": "_base",
+      "binaryDir": "${sourceDir}/bin/asan/intermediates",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "${sourceDir}/bin/asan",
+        "CMAKE_LIBRARY_OUTPUT_DIRECTORY": "${sourceDir}/bin/asan",
+        "CMAKE_ARCHIVE_OUTPUT_DIRECTORY": "${sourceDir}/bin/asan/intermediates",
+        "ENABLE_ASAN": "ON"
+      }
+    },
+    {
+      "name": "Debug-UBSan",
+      "displayName": "Debug (UBSan)",
+      "description": "Debug build with UndefinedBehaviorSanitizer",
+      "inherits": "_base",
+      "binaryDir": "${sourceDir}/bin/ubsan/intermediates",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "${sourceDir}/bin/ubsan",
+        "CMAKE_LIBRARY_OUTPUT_DIRECTORY": "${sourceDir}/bin/ubsan",
+        "CMAKE_ARCHIVE_OUTPUT_DIRECTORY": "${sourceDir}/bin/ubsan/intermediates",
+        "ENABLE_UBSAN": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "Debug",
+      "configurePreset": "Debug",
+      "jobs": 12
+    },
+    {
+      "name": "RelWithDebInfo",
+      "configurePreset": "RelWithDebInfo",
+      "jobs": 12
+    },
+    {
+      "name": "Release",
+      "configurePreset": "Release",
+      "jobs": 12
+    },
+    {
+      "name": "Debug-ASan",
+      "configurePreset": "Debug-ASan",
+      "jobs": 12
+    },
+    {
+      "name": "Debug-UBSan",
+      "configurePreset": "Debug-UBSan",
+      "jobs": 12
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "Debug",
+      "configurePreset": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "RelWithDebInfo",
+      "configurePreset": "RelWithDebInfo",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "Release",
+      "configurePreset": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "Debug-ASan",
+      "configurePreset": "Debug-ASan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "Debug-UBSan",
+      "configurePreset": "Debug-UBSan",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,122 @@
+//
+// Created by Dottik on 24/12/2026.
+//
+#include <Ct/Serialize.hpp>
+#include <Ct/Tensor.hpp>
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <optional>
+#include <random>
+
+using Ct::Device;
+using Ct::Tensor;
+
+static Tensor Random(const Ct::Shape &shape, Device device, unsigned seed) {
+    std::mt19937 engine(seed);
+    std::uniform_real_distribution<float> spread(-1.0f, 1.0f);
+    std::size_t count = 1;
+    for (const std::int64_t size : shape) {
+        count *= static_cast<std::size_t>(size);
+    }
+    std::vector<float> values(count);
+    for (float &value : values) {
+        value = spread(engine);
+    }
+    return Tensor::FromData(shape, std::move(values), device);
+}
+
+static Ct::RowIndex Ids(Device device, std::int64_t count, std::int64_t rows) {
+    std::vector<std::int64_t> ids;
+    for (std::int64_t at = 0; at < count; ++at) {
+        ids.push_back(at * 7 % rows);
+    }
+    Ct::RowIndex index = Ct::RowIndex::Prepare(ids, rows);
+    index.Upload(device);
+    return index;
+}
+
+// Every kernel once, on shapes that are not multiples of the kernels' block sizes.
+static std::vector<std::pair<std::string, std::vector<float>>> Outputs(Device device) {
+    std::vector<std::pair<std::string, std::vector<float>>> out;
+    const auto record = [&](const std::string &name, const Tensor &value) { out.emplace_back(name, value.Data()); };
+    const Tensor a = Random({1, 37, 24}, device, 1), b = Random({24}, device, 2), m = Random({19, 24}, device, 3);
+    record("binary", a * b + a / (b + 3.0f) - a);
+    record("unary", ((a.Exp() + 2.0f).Pow(-0.5f) * a.Sigmoid() + a.Silu()).Clamp(-0.4f, 0.4f));
+    record("concat", Tensor::Concat({a, a.Narrow(1, 3, 5), a}, 1));
+    record("narrow", a.Narrow(2, 5, 7));
+    record("sum", a.Sum(1, true));
+    record("softmax", a.Softmax(2) * a.Softmax(1));
+    record("matmul", a.MatMul(Random({24, 40}, device, 4)));
+    record("matmul_transposed", a.MatMulTransposed(m));
+    record("transposed_matmul", a.TransposedMatMul(Random({1, 37, 40}, device, 5)));
+    const Ct::RowIndex ids = Ids(device, 23, 19);
+    record("gather", m.GatherRows(ids));
+    record("gather_sum", m.GatherWeightedSum(Ids(device, 30, 19), Random({10, 3, 1}, device, 6)));
+    const Tensor rows = Random({23, 24}, device, 7);
+    record("rms_norm", rows.RmsNorm(b, 1e-5f, 1.0f, rows));
+    record("rms_shift", rows.RmsNormShift(b, 1e-5f, Random({24}, device, 8), m, &ids, Random({23}, device, 9)));
+    record("quantize", rows.QuantizeRowsAbsMax(127.0f));
+    const Tensor query = Random({2, 9, 3, 8}, device, 10), key = Random({2, 9, 3, 8}, device, 11);
+    record("masked_attention", query.MaskedAttention(key, key, Random({2 * 3 * 9}, device, 12), 0.35f));
+    record("window_attention", query.WindowAttention(key, key, Random({2 * 3 * 9}, device, 13), 2, 0.35f));
+    record("sequence_conv", a.SequenceConv(Random({24, 5}, device, 14)));
+    record("rotate", query.RotatePairs(key));
+    record("rope", query.Rope(Random({1, 12, 1, 4}, device, 15), Random({1, 12, 1, 4}, device, 16)));
+    record("blend", Tensor::BlendSum({m, m * m}, Random({2, 24}, device, 17)));
+    const Tensor at = Tensor::FromData({3}, {1.0f, 1.0f, 4.0f}, device);
+    record("add_at", m.AddAt(at, at, Random({3}, device, 18)));
+    return out;
+}
+
+TEST_CASE("CPU operations compute what they say", "[ct]") {
+    const Tensor a = Tensor::FromData({2, 2}, {1, 2, 3, 4});
+    const Tensor b = Tensor::FromData({2, 2}, {5, 6, 7, 8});
+    CHECK(a.MatMul(b).Data() == std::vector<float>{19, 22, 43, 50});
+    CHECK(a.MatMulTransposed(b).Data() == std::vector<float>{17, 23, 39, 53});
+    CHECK(a.Sum(0).Data() == std::vector<float>{4, 6});
+    CHECK((a - Tensor::FromData({2, 1}, {1, 3})).Data() == std::vector<float>{0, 1, 0, 1});
+    CHECK(a.Softmax(1).Data()[0] == Catch::Approx(1.0f / (1.0f + std::exp(1.0f))));
+}
+
+TEST_CASE("Bad shapes and ids are rejected", "[ct]") {
+    const Tensor table = Tensor::Zeros({4, 2});
+    CHECK_THROWS(Ct::RowIndex::Prepare({4}, 4));
+    CHECK_THROWS(Ct::RowIndex::Prepare({-1}, 4));
+    CHECK_THROWS(table.GatherRows(Ct::RowIndex::Prepare({4}, 5)));
+    CHECK_THROWS(table.MatMul(table));
+    CHECK_THROWS(Tensor::FromData({3}, {1.0f}));
+}
+
+TEST_CASE("A file that is not a checkpoint is rejected", "[ct]") {
+    CHECK_THROWS(Ct::serialize::ReadAll("does-not-exist.snm"));
+    std::ofstream("ct_bad.snm", std::ios::binary) << "CTCHK001\x03";
+    CHECK_THROWS(Ct::serialize::ReadAll("ct_bad.snm"));
+    std::filesystem::remove("ct_bad.snm");
+}
+
+TEST_CASE("GPU kernels agree with the CPU", "[ct][gpu]") {
+    std::optional<Device> device;
+    try {
+        device = Ct::ParseDevice("gpu");
+    } catch (const std::runtime_error &error) {
+        SKIP(error.what());
+    }
+    const auto expected = Outputs(Device::Cpu), actual = Outputs(*device);
+    REQUIRE(expected.size() == actual.size());
+    for (std::size_t op = 0; op < expected.size(); ++op) {
+        INFO(expected[op].first);
+        REQUIRE(expected[op].second.size() == actual[op].second.size());
+        float worst = 0.0f;
+        for (std::size_t at = 0; at < expected[op].second.size(); ++at) {
+            const float want = expected[op].second[at];
+            worst = std::max(worst, std::abs(want - actual[op].second[at]) / std::max(1.0f, std::abs(want)));
+        }
+        CHECK(worst < 1e-4f);
+    }
+}
