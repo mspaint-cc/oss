@@ -103,13 +103,16 @@ bool LongBracket(std::string_view code, std::size_t start, std::size_t& body,
     return true;
 }
 
-} // namespace
-
-std::vector<LexToken> LexLuau(std::string_view code) {
-    std::vector<LexToken> tokens;
-    std::size_t index = 0;
+// Lexes from `index`; inside a string interpolation, stops at the `}` that closes it.
+void LexCode(std::string_view code, std::size_t& index, bool interpolation, std::vector<LexToken>& tokens) {
+    std::size_t braces = 0;
     while (index < code.size()) {
         const char value = code[index];
+        if (interpolation && value == '}' && braces == 0) {
+            return;
+        }
+        braces += value == '{' ? 1 : 0;
+        braces -= value == '}' && braces > 0 ? 1 : 0;
         if (value == '\n') {
             tokens.push_back({"\n", TokenKind::Newline, true});
             ++index;
@@ -170,14 +173,35 @@ std::vector<LexToken> LexLuau(std::string_view code) {
         }
 
         if (value == '`') {
-            std::size_t end = code.find('`', index + 1);
-            if (end == std::string_view::npos) {
-                end = code.size();
+            tokens.push_back({"`", TokenKind::Op, true});
+            std::size_t text = ++index;
+            const auto flush = [&] {
+                PushTextTokens(code.substr(text, std::min(index, code.size()) - text), false, tokens);
+            };
+            while (index < code.size() && code[index] != '`') {
+                if (code.substr(index, 3) == "\\u{") {
+                    index = std::min(code.find('}', index), code.size() - 1) + 1;
+                } else if (code[index] == '\\') {
+                    index += 2;
+                } else if (code[index] == '{') {
+                    flush();
+                    tokens.push_back({"{", TokenKind::Op, true});
+                    LexCode(code, ++index, true, tokens);
+                    if (index < code.size()) {
+                        tokens.push_back({"}", TokenKind::Op, true});
+                        ++index;
+                    }
+                    text = index;
+                } else {
+                    ++index;
+                }
             }
-            tokens.push_back({"`", TokenKind::Op, true});
-            PushTextTokens(code.substr(index + 1, end - (index + 1)), false, tokens);
-            tokens.push_back({"`", TokenKind::Op, true});
-            index = std::min(end + 1, code.size());
+            flush();
+            if (index < code.size()) {
+                tokens.push_back({"`", TokenKind::Op, true});
+                ++index;
+            }
+            index = std::min(index, code.size());
             continue;
         }
 
@@ -263,6 +287,14 @@ std::vector<LexToken> LexLuau(std::string_view code) {
             ++index;
         }
     }
+}
+
+} // namespace
+
+std::vector<LexToken> LexLuau(std::string_view code) {
+    std::vector<LexToken> tokens;
+    std::size_t index = 0;
+    LexCode(code, index, false, tokens);
     return tokens;
 }
 

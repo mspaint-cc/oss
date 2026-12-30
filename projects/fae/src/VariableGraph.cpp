@@ -169,30 +169,158 @@ bool IfExpression(const std::vector<Item>& items, std::size_t at) {
         return false;
     }
     const Item& previous = items[at - 1];
+    // `;` and `T?` end what came before; `>` and `...` do when the `if` starts a line.
+    if (IsOp(previous, ";") || IsOp(previous, "?")
+        || ((IsOp(previous, ">") || IsOp(previous, "...")) && items[at].line != previous.line)) {
+        return false;
+    }
+    // A `>` with a `<` shortly before it closed a generic type (`Spring<T>if`), not a comparison.
+    if (IsOp(previous, ">")) {
+        std::int64_t depth = 0;
+        for (std::size_t open = at; open-- > 0 && at - open < 64;) {
+            depth += IsOp(items[open], ">") ? 1 : IsOp(items[open], "<") ? -1 : 0;
+            if (depth == 0) {
+                return false;
+            }
+        }
+    }
     return (previous.kind == ItemKind::Op && !ClosesBlock(previous)) || IsKeyword(previous, "return")
-        || IsKeyword(previous, "and") || IsKeyword(previous, "or") || IsKeyword(previous, "not");
+        || IsKeyword(previous, "and") || IsKeyword(previous, "or") || IsKeyword(previous, "not")
+        || IsKeyword(previous, "in");
+}
+
+// Keywords only in some positions: `type`, `typeof` and `export` may name a variable.
+bool Contextual(const Item& item) {
+    return IsKeyword(item, "type") || IsKeyword(item, "typeof") || IsKeyword(item, "export");
+}
+
+// End (exclusive) of the bracket group opening at `at`; `<>` count, as inside types.
+std::size_t GroupEnd(const std::vector<Item>& items, std::size_t at) {
+    std::int64_t depth = 0;
+    for (; at < items.size(); ++at) {
+        const Item& item = items[at];
+        depth += OpensBlock(item) || IsOp(item, "<") ? 1 : ClosesBlock(item) || IsOp(item, ">") ? -1 : 0;
+        if (depth <= 0) {
+            return at + 1;
+        }
+    }
+    return at;
+}
+
+// End (exclusive) of the type expression starting at `at`.
+std::size_t TypeEnd(const std::vector<Item>& items, std::size_t at) {
+    while (at < items.size()) {
+        if (IsOp(items[at], "|") || IsOp(items[at], "&") || IsOp(items[at], "...")) {
+            ++at;
+            continue;
+        }
+        if (IsOp(items[at], "<")) {  // generic function type
+            at = GroupEnd(items, at);
+            continue;
+        }
+        if (IsKeyword(items[at], "typeof")) {
+            at = GroupEnd(items, at + 1);
+        } else if (IsOp(items[at], "(") || IsOp(items[at], "{")) {
+            at = GroupEnd(items, at);
+        } else {
+            ++at;
+            if (at + 1 < items.size() && IsOp(items[at], ".")) {
+                at += 2;
+            }
+            if (at < items.size() && IsOp(items[at], "<")) {
+                at = GroupEnd(items, at);
+            }
+        }
+        while (at < items.size() && (IsOp(items[at], "?") || IsOp(items[at], "..."))) {
+            ++at;
+        }
+        if (at >= items.size() || !(IsOp(items[at], "->") || IsOp(items[at], "|") || IsOp(items[at], "&"))) {
+            return at;
+        }
+        ++at;
+    }
+    return items.size();
+}
+
+// Past the `: Type` annotation at `at`, if there is one.
+std::size_t SkipType(const std::vector<Item>& items, std::size_t at) {
+    return at < items.size() && IsOp(items[at], ":") ? TypeEnd(items, at + 1) : at;
+}
+
+// Items that name a type, a namespace apart from locals. `Module.Type` prefixes and `typeof(...)`
+// arguments are values and stay unmarked.
+std::vector<bool> TypeNames(const std::vector<Item>& items) {
+    std::vector<bool> typed(items.size());
+    const auto mark = [&](std::size_t at, std::size_t end) {
+        for (; at < std::min(end, items.size()); ++at) {
+            if (IsKeyword(items[at], "typeof")) {
+                at = GroupEnd(items, at + 1) - 1;
+            } else if (items[at].kind == ItemKind::Name && !(at + 1 < items.size() && IsOp(items[at + 1], "."))) {
+                typed[at] = true;
+            }
+        }
+    };
+    for (std::size_t at = 0; at + 1 < items.size(); ++at) {
+        const Item& next = items[at + 1];
+        if (IsKeyword(items[at], "type") && next.kind == ItemKind::Name && !(at > 0 && IsOp(items[at - 1], "."))) {
+            std::size_t equals = at + 2;
+            if (equals < items.size() && IsOp(items[equals], "<")) {
+                equals = GroupEnd(items, equals);
+            }
+            if (equals < items.size() && IsOp(items[equals], "=")) {
+                mark(at + 1, TypeEnd(items, equals + 1));
+            }
+        } else if (IsKeyword(items[at], "type") && IsKeyword(next, "function") && at + 2 < items.size()) {
+            typed[at + 2] = true;
+        } else if (IsOp(items[at], "::")) {
+            mark(at + 1, TypeEnd(items, at + 1));
+        } else if (IsOp(items[at], ":")) {
+            const bool method = next.kind == ItemKind::Name && at + 2 < items.size()
+                && (IsOp(items[at + 2], "(") || IsOp(items[at + 2], "{") || items[at + 2].kind == ItemKind::String);
+            if (!method) {
+                mark(at + 1, TypeEnd(items, at + 1));
+            }
+        } else if (IsKeyword(items[at], "function")) {
+            std::size_t open = at + 1;
+            while (open < items.size() && (items[open].kind == ItemKind::Name || IsOp(items[open], ".") || IsOp(items[open], ":"))) {
+                ++open;
+            }
+            if (open < items.size() && IsOp(items[open], "<")) {
+                mark(open, GroupEnd(items, open));
+            }
+        }
+    }
+    return typed;
 }
 
 // End (exclusive) of the statement whose expression starts at `begin`: a statement keyword, `;`,
 // a name juxtaposed to a finished operand, or a line break that no operator carries over.
 std::size_t StatementEnd(const std::vector<Item>& items, std::size_t begin) {
-    std::int64_t depth = 0;
+    std::int64_t depth = 0, choices = 0;  // `choices`: if-expressions awaiting their `else`
+    std::size_t branch = items.size();  // the last `then`/`else` of an if-expression; an `if` right after it nests
     for (std::size_t at = begin; at < items.size(); ++at) {
         const Item& item = items[at];
-        if (depth == 0 && at > begin) {
+        const bool starts = IsKeyword(item, "if") && (IfExpression(items, at) || (at > 0 && branch == at - 1));
+        const bool choice = starts
+            || (choices > 0 && (IsKeyword(item, "then") || IsKeyword(item, "elseif") || IsKeyword(item, "else")));
+        choices += starts ? 1 : choice && IsKeyword(item, "else") ? -1 : 0;
+        branch = choice && !starts && !IsKeyword(item, "elseif") ? at : branch;
+        if (depth == 0 && at > begin && !choice) {
             const Item& previous = items[at - 1];
             const bool operand = previous.kind == ItemKind::Name || previous.kind == ItemKind::Number
                 || previous.kind == ItemKind::String || ClosesBlock(previous) || IsKeyword(previous, "end")
-                || IsKeyword(previous, "nil") || IsKeyword(previous, "true") || IsKeyword(previous, "false");
+                || IsKeyword(previous, "nil") || IsKeyword(previous, "true") || IsKeyword(previous, "false")
+                || IsOp(previous, "...") || IsOp(previous, "?") || (IsOp(previous, ">") && item.line != previous.line)
+                || Contextual(previous);
             const bool carried = (item.kind == ItemKind::Op && !IsOp(item, "("))
                 || IsKeyword(item, "and") || IsKeyword(item, "or");
-            if (StartsStatement(item) || IsOp(item, ";") || (operand && item.kind == ItemKind::Name)
+            if (StartsStatement(item) || IsOp(item, ";") || (operand && (item.kind == ItemKind::Name || IsKeyword(item, "function")))
                 || (item.line != previous.line && operand && !carried)) {
                 return at;
             }
         }
         if (OpensBlock(item) || IsKeyword(item, "function") || IsKeyword(item, "do")
-            || (IsKeyword(item, "if") && !IfExpression(items, at)) || IsKeyword(item, "repeat")) {
+            || (IsKeyword(item, "if") && !starts) || IsKeyword(item, "repeat")) {
             ++depth;
         } else if (ClosesBlock(item) || IsKeyword(item, "end") || IsKeyword(item, "until")) {
             if (depth == 0) {
@@ -208,6 +336,7 @@ std::size_t StatementEnd(const std::vector<Item>& items, std::size_t begin) {
 // other item keeps its text. `local` names become visible after their initialisers.
 std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
     std::vector<std::string> keys(items.size());
+    const std::vector<bool> typed = TypeNames(items);
     std::vector<std::unordered_map<std::string, std::string>> scopes(1);
     struct Pending {
         std::string name, key;
@@ -218,6 +347,7 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
     std::size_t params_at = items.size();
     std::vector<std::size_t> closes;  // `repeat` scopes end after their `until` condition
     std::vector<bool> ifs;  // open `if`s, innermost last: true for an if-expression
+    std::size_t branch = items.size();  // last `then`/`else` of an if-expression; an `if` right after it is one too
     std::vector<bool> if_scopes(1, false);  // per scope, whether an `if` statement's `end` closes it
     std::int64_t declared = 0, loop_do = 0;
     // Open brackets and scopes, innermost last ('B' = scope): a name directly inside `{}` before `=` is a field key.
@@ -244,23 +374,14 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
             pending.push_back({items[at].text, keys[at]});
         }
     };
-    const auto skip_type = [&](std::size_t at) {
-        std::int64_t depth = 0;
-        for (; at < items.size(); ++at) {
-            const Item& item = items[at];
-            if (depth == 0 && (IsOp(item, ",") || IsOp(item, "=") || IsOp(item, ")") || IsKeyword(item, "in"))) {
-                break;
-            }
-            depth += OpensBlock(item) || IsOp(item, "<") ? 1 : ClosesBlock(item) || IsOp(item, ">") ? -1 : 0;
-        }
-        return at;
-    };
     const auto declare_list = [&](std::size_t at, bool now) {
-        while (at < items.size() && items[at].kind == ItemKind::Name) {
-            declare(at, now);
+        while (at < items.size() && (items[at].kind == ItemKind::Name || Contextual(items[at]))) {
+            if (items[at].kind == ItemKind::Name) {
+                declare(at, now);
+            }
             ++at;
             if (at < items.size() && IsOp(items[at], ":")) {
-                at = skip_type(at);
+                at = SkipType(items, at);
             }
             if (at >= items.size() || !IsOp(items[at], ",")) {
                 break;
@@ -287,7 +408,9 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
             for (std::size_t cursor = at + 1; cursor < items.size() && !IsOp(items[cursor], ")");) {
                 if (items[cursor].kind == ItemKind::Name) {
                     declare(cursor, true);
-                    cursor = skip_type(cursor + 1);
+                    ++cursor;
+                } else if (IsOp(items[cursor], ":")) {
+                    cursor = SkipType(items, cursor);
                 } else {
                     ++cursor;
                 }
@@ -310,7 +433,7 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
         }
         keys[at] = item.text;
         if (item.kind == ItemKind::Name) {
-            if (at > 0 && (IsOp(items[at - 1], ".") || IsOp(items[at - 1], ":"))) {
+            if (typed[at] || (at > 0 && (IsOp(items[at - 1], ".") || IsOp(items[at - 1], ":")))) {
                 continue;
             }
             const bool field_key = !nesting.empty() && nesting.back() == '{' && at > 0
@@ -351,7 +474,14 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
             }
         } else if (item.text == "for") {
             push();
-            declare_list(at + 1, true);
+            // Loop variables are not visible to the bounds or the iterator.
+            const std::size_t first = pending.size(), cursor = declare_list(at + 1, false);
+            const std::size_t activate = cursor < items.size() && (IsOp(items[cursor], "=") || IsKeyword(items[cursor], "in"))
+                ? StatementEnd(items, cursor + 1) : cursor;
+            for (std::size_t waiting = first; waiting < pending.size(); ++waiting) {
+                pending[waiting].scope = scopes.size() - 1;
+                pending[waiting].activate = activate;
+            }
             ++loop_do;
         } else if (item.text == "do") {
             if (loop_do > 0) {
@@ -364,13 +494,14 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
         } else if (item.text == "until") {
             closes.push_back(StatementEnd(items, at + 1));
         } else if (item.text == "if") {
-            ifs.push_back(IfExpression(items, at));
+            ifs.push_back(IfExpression(items, at) || (at > 0 && branch == at - 1));
         } else if (item.text == "end") {
             if (if_scopes.back() && !ifs.empty()) {
                 ifs.pop_back();
             }
             pop();
         } else if (!ifs.empty() && ifs.back()) {
+            branch = item.text == "then" || item.text == "else" ? at : branch;
             if (item.text == "else") {
                 ifs.pop_back();
             }
@@ -617,6 +748,8 @@ struct Builder {
     // Declares the names of the comma list at `at` (stopping at `=`/`in`).
     std::vector<std::int64_t> DeclareList(std::size_t& at, const std::string& kind) {
         std::vector<std::int64_t> declared;
+        for (; at + 1 < items.size() && Contextual(items[at]) && IsOp(items[at + 1], ","); at += 2) {
+        }
         while (at < items.size() && items[at].kind == ItemKind::Name) {
             const std::int64_t id = Variable(at);
             declaration_sites.insert(at);
@@ -629,14 +762,11 @@ struct Builder {
             declared.push_back(id);
             ++at;
             if (at < items.size() && IsOp(items[at], ":")) {
-                // Type annotation: skip to the next `,`/`=`/`in`.
-                while (at < items.size() && !IsOp(items[at], ",") && !IsOp(items[at], "=")
-                       && !IsKeyword(items[at], "in") && !IsOp(items[at], ")")) {
-                    ++at;
-                }
+                at = SkipType(items, at);
             }
             if (at < items.size() && IsOp(items[at], ",")) {
-                ++at;
+                for (++at; at + 1 < items.size() && Contextual(items[at]) && IsOp(items[at + 1], ","); at += 2) {
+                }
                 continue;
             }
             break;
@@ -659,12 +789,9 @@ struct Builder {
                 declared.push_back(id);
                 ++position;
                 ++at;
-                while (at < items.size() && !IsOp(items[at], ",") && !IsOp(items[at], ")")) {
-                    ++at;
-                }
                 continue;
             }
-            ++at;
+            at = IsOp(items[at], ":") ? SkipType(items, at) : at + 1;
         }
         return declared;
     }
@@ -918,7 +1045,7 @@ struct Builder {
             const Item& item = items[at];
             // while/for open their block with `do`, if with `if` (not `then`).
             if (IsKeyword(item, "function") || IsKeyword(item, "do")
-                || IsKeyword(item, "if") || IsKeyword(item, "repeat")) {
+                || (IsKeyword(item, "if") && !Fae::IfExpression(items, at)) || IsKeyword(item, "repeat")) {
                 ++depth;
             } else if (IsKeyword(item, "end") || IsKeyword(item, "until")) {
                 if (--depth == 0) {
@@ -969,7 +1096,7 @@ struct Builder {
         std::int64_t depth = 1;
         for (std::size_t at = close + 1; at < items.size(); ++at) {
             const Item& item = items[at];
-            if (IsKeyword(item, "function") || IsKeyword(item, "do") || IsKeyword(item, "if")
+            if (IsKeyword(item, "function") || IsKeyword(item, "do") || (IsKeyword(item, "if") && !Fae::IfExpression(items, at))
                 || IsKeyword(item, "repeat")) {
                 ++depth;
             } else if ((IsKeyword(item, "end") || IsKeyword(item, "until")) && --depth == 0) {
@@ -1036,7 +1163,7 @@ struct Builder {
             bool returned = false;
             for (std::size_t cursor = close + 1; cursor < items.size(); ++cursor) {
                 const Item& item = items[cursor];
-                if (IsKeyword(item, "function") || IsKeyword(item, "do") || IsKeyword(item, "if")
+                if (IsKeyword(item, "function") || IsKeyword(item, "do") || (IsKeyword(item, "if") && !Fae::IfExpression(items, cursor))
                     || IsKeyword(item, "repeat")) {
                     ++depth;
                 } else if (IsKeyword(item, "end") || IsKeyword(item, "until")) {

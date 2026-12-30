@@ -1,11 +1,16 @@
 //
 // Created by Dottik on 24/12/2026.
 //
+#include "LuauLexer.hpp"
 #include "Rename.hpp"
+#include "VariableGraph.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdlib>
+#include <map>
+#include <set>
 
 static const char *const kScript = R"(local Players = game:GetService("Players")
 local v1 = Players.LocalPlayer
@@ -41,3 +46,92 @@ TEST_CASE("Fae never renames a local onto a name another keeps", "[fae]") {
 }
 
 TEST_CASE("Fae rejects a file that is not a checkpoint", "[fae]") { CHECK_THROWS(Fae::Model::Load("does-not-exist.snm", Ct::Device::Cpu)); }
+
+TEST_CASE("Type annotations declare no names and if-expressions open no block", "[fae][lexer]") {
+    const Fae::DocumentGraph graph = Fae::ExtractGraph(Fae::LexLuau(
+        "local function pick(config: {title: string, size: number}, other: Map<string, number>)\n"
+        "    local flags: {first: number, second: number} = config\n"
+        "    local chosen = if other then flags else config\n"
+        "    return chosen\n"
+        "end\n"
+        "local function later()\n"
+        "    local inner = 1\n"
+        "    return inner\n"
+        "end\n"));
+    std::set<std::string> declared;
+    for (const auto& variable : graph.variables) {
+        if (!variable.declaration.empty()) {
+            declared.insert(variable.name);
+        }
+    }
+    CHECK(declared == std::set<std::string>{"pick", "config", "other", "flags", "chosen", "later", "inner"});
+}
+
+TEST_CASE("Locals read inside string interpolation bind to their declaration", "[fae][graph]") {
+    const std::string source =
+        "do local a = 1 print(`x {a} \\{a} {`{a + #{a}}`}`) end\n"
+        "do local a = 2 print(a) end\n";
+    const std::vector<Fae::LexToken> tokens = Fae::LexLuau(source);
+    std::string joined;
+    for (const Fae::LexToken& token : tokens) {
+        joined += token.text;
+    }
+    REQUIRE(joined == source);
+    std::vector<std::int64_t> counts;
+    for (const Fae::GraphVariable& variable : Fae::ExtractGraph(tokens).variables) {
+        counts.push_back(variable.occurrences);
+    }
+    REQUIRE(counts == std::vector<std::int64_t>{4, 2});
+}
+
+TEST_CASE("Type names are not uses of a local with the same name", "[fae][graph]") {
+    const Fae::DocumentGraph graph = Fae::ExtractGraph(Fae::LexLuau(
+        "local Legend = {}\n"
+        "local T = require(script.T)\n"
+        "export type Legend<V = string> = { Legend: V, make: (Legend: number) -> Legend<V>? }\n"
+        "local later: Legend\n"
+        "later = Legend :: Legend | T.Legend | typeof(Legend)\n"
+        "local function f<Legend>(a: Legend, ...: Legend): Legend return a end\n"));
+    std::map<std::string, std::int64_t> counts;
+    for (const Fae::GraphVariable& variable : graph.variables) {
+        counts[variable.name] += variable.occurrences;
+    }
+    REQUIRE(counts == std::map<std::string, std::int64_t>{{"Legend", 3}, {"T", 2}, {"a", 2}, {"f", 1}, {"later", 2}});
+}
+
+TEST_CASE("An if statement after `;` or an optional type keeps the enclosing scope", "[fae][graph]") {
+    const Fae::DocumentGraph graph = Fae::ExtractGraph(Fae::LexLuau(
+        "local function f(value: Instance)\n"
+        "  local a = value; if a then return end; if a then return end\n"
+        "  local b = a :: Instance?\n"
+        "  if b then end\n"
+        "  local c, d = ...\n"
+        "  c.x = d :: number?\n"
+        "  return value, a, b, c, d\n"
+        "end\n"));
+    std::map<std::string, std::int64_t> counts;
+    for (const Fae::GraphVariable& variable : graph.variables) {
+        counts[variable.name] += variable.occurrences;
+    }
+    REQUIRE(counts == std::map<std::string, std::int64_t>{{"a", 5}, {"b", 3}, {"c", 3}, {"d", 3}, {"f", 1}, {"value", 3}});
+}
+
+TEST_CASE("Initialisers and loop iterators read the outer name", "[fae][graph]") {
+    const Fae::DocumentGraph graph = Fae::ExtractGraph(Fae::LexLuau(
+        "local next, type, pairs = next, type, pairs\n"
+        "local skill = {}\n"
+        "for _, skill in ipairs(skill.list) do print(skill) end\n"
+        "for _, part in if skill then skill.parts else {} do print(part) end\n"
+        "local type = skill.kind\n"
+        "local part = if skill then part else if skill then nil else nil\n"
+        "return next, pairs, skill, part\n"));
+    std::vector<std::pair<std::string, std::int64_t>> counts;
+    for (const Fae::GraphVariable& variable : graph.variables) {
+        if (variable.name != "_") {
+            counts.emplace_back(variable.name, variable.occurrences);
+        }
+    }
+    std::ranges::sort(counts);
+    REQUIRE(counts == std::vector<std::pair<std::string, std::int64_t>>{
+        {"next", 2}, {"pairs", 2}, {"part", 2}, {"part", 2}, {"skill", 2}, {"skill", 8}});
+}
