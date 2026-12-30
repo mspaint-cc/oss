@@ -254,7 +254,7 @@ CT_RANGE(MatMul) {
 
 // e^x to about 2 ulp; inputs below the fp32 range give a negligible positive value.
 static inline void Exp(F8 &x) {
-    x = __builtin_elementwise_max(x, F8{} - 87.0f);
+    x = x > -87.0f ? x : F8{} - 87.0f;
     const F8 n = __builtin_elementwise_floor(x * 1.44269504f + 0.5f);
     const F8 r = (x - n * 0.693359375f) + n * 2.12194440e-4f;
     F8 y = F8{} + 1.9875691e-4f;
@@ -325,7 +325,7 @@ CT_RANGE(Attention) {
             for (int s = 0; s < padded; s += 8) {
                 F8 part;
                 Load(part, row + s);
-                peaks = __builtin_elementwise_max(peaks, part);
+                peaks = part > peaks ? part : peaks;
             }
             float peak = peaks[0];
             for (int lane = 1; lane < 8; ++lane) {
