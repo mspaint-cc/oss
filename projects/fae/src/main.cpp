@@ -10,6 +10,11 @@
 #include <iostream>
 #include <iterator>
 #include <span>
+#ifdef _WIN32
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 static constexpr const char *kUsage = "usage: fae rename --model <checkpoint.snm> --file <script.luau> [--device cpu|hip|cuda|metal] [--beam 1-16]\n"
                                       "                  [--min-confidence 0-1] [--only a,b*] [--skip a,b*] [--json]\n";
@@ -74,6 +79,10 @@ static int Run(std::span<char *> arguments) {
     const Fae::Model loaded = Fae::Model::Load(model, device.empty() ? Ct::Device::Cpu : Ct::ParseDevice(device));
     const Fae::Renaming renaming = Fae::RenameScript(loaded, code, beam, selection);
     if (!json) {
+#ifdef _WIN32
+        // The script's own line endings come through: text mode would turn its CRLF into CR CRLF.
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
         std::cout << renaming.source;
         return 0;
     }
