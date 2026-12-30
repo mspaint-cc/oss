@@ -7,6 +7,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -82,6 +83,57 @@ TEST_CASE("CPU operations compute what they say", "[ct]") {
     CHECK(a.Sum(0).Data() == std::vector<float>{4, 6});
     CHECK((a - Tensor::FromData({2, 1}, {1, 3})).Data() == std::vector<float>{0, 1, 0, 1});
     CHECK(a.Softmax(1).Data()[0] == Catch::Approx(1.0f / (1.0f + std::exp(1.0f))));
+}
+
+// Sizes past the tile and block sizes of the CPU kernels, against plain loops.
+TEST_CASE("Tiled CPU matrix product and attention match plain loops", "[ct]") {
+    constexpr std::int64_t tokens = 130, heads = 3, width = 32, step = heads * width;
+    const auto worst = [](const std::vector<float> &want, const std::vector<float> &got) {
+        float out = 0.0f;
+        for (std::size_t at = 0; at < want.size(); ++at) {
+            out = std::max(out, std::abs(want[at] - got[at]) / std::max(1.0f, std::abs(want[at])));
+        }
+        return out;
+    };
+    const Tensor a = Random({tokens, width}, Device::Cpu, 20), b = Random({40, width}, Device::Cpu, 21);
+    std::vector<float> product(tokens * 40, 0.0f);
+    for (std::int64_t r = 0; r < tokens; ++r) {
+        for (std::int64_t c = 0; c < 40; ++c) {
+            for (std::int64_t k = 0; k < width; ++k) {
+                product[r * 40 + c] += a.Data()[r * width + k] * b.Data()[c * width + k];
+            }
+        }
+    }
+    CHECK(worst(product, a.MatMulTransposed(b).Data()) < 1e-5f);
+
+    const Tensor query = Random({1, tokens, heads, width}, Device::Cpu, 22), key = Random({1, tokens, heads, width}, Device::Cpu, 23);
+    const Tensor value = Random({1, tokens, heads, width}, Device::Cpu, 24), mask = Random({heads * tokens}, Device::Cpu, 25);
+    for (const std::int64_t radius : {std::int64_t{-1}, std::int64_t{7}}) {
+        std::vector<float> expected(tokens * step, 0.0f);
+        for (std::int64_t t = 0; t < tokens; ++t) {
+            for (std::int64_t h = 0; h < heads; ++h) {
+                const std::int64_t first = radius < 0 ? 0 : std::max<std::int64_t>(0, t - radius);
+                const std::int64_t last = radius < 0 ? tokens : std::min(tokens, t + radius + 1);
+                std::vector<float> weight(tokens, 0.0f);
+                float total = 0.0f;
+                for (std::int64_t s = first; s < last; ++s) {
+                    float score = 0.0f;
+                    for (std::int64_t k = 0; k < width; ++k) {
+                        score += query.Data()[t * step + h * width + k] * key.Data()[s * step + h * width + k];
+                    }
+                    weight[s] = std::exp(score * 0.35f + mask.Data()[h * tokens + s]);
+                    total += weight[s];
+                }
+                for (std::int64_t s = first; s < last; ++s) {
+                    for (std::int64_t k = 0; k < width; ++k) {
+                        expected[t * step + h * width + k] += weight[s] / total * value.Data()[s * step + h * width + k];
+                    }
+                }
+            }
+        }
+        const Tensor got = radius < 0 ? query.MaskedAttention(key, value, mask, 0.35f) : query.WindowAttention(key, value, mask, radius, 0.35f);
+        CHECK(worst(expected, got.Data()) < 1e-4f);
+    }
 }
 
 TEST_CASE("Bad shapes and ids are rejected", "[ct]") {

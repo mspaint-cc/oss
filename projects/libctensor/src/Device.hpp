@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 
 #define CT_KERNEL_LIST(X)                                                                                                                                      \
     X(ct_binary)                                                                                                                                               \
@@ -59,6 +61,9 @@ namespace Ct::detail {
 
     /// Runs `items` work items on the CPU; `cost` is a rough operation count per item, to decide on threading.
     void RunCpu(Kernel kernel, const Params &params, const Inputs &inputs, void *out, std::int32_t items, std::int64_t cost);
+
+    /// Runs body(first, last) over [0, rows) on the CPU threads, for host loops that fuse several kernels.
+    void RunCpuRows(std::int32_t rows, std::int64_t cost, const std::function<void(std::int32_t, std::int32_t)> &body);
 
     /// The text of Kernels.inl.
     const char *KernelSource();

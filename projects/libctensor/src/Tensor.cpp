@@ -4,11 +4,58 @@
 #include "Device.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace Ct {
     namespace detail {
+        // Released CPU buffers of 1 MiB and up are kept for reuse: fresh ones cost a page fault per 4 KiB.
+        struct HostCache {
+            static constexpr std::size_t kSmallest = 1 << 18, kLimit = std::size_t{1} << 27;
+            std::mutex lock;
+            std::multimap<std::size_t, std::vector<float>> free;
+            std::size_t held = 0;
+
+            static HostCache &Instance() {
+                static HostCache cache;
+                return cache;
+            }
+
+            std::vector<float> Take(std::size_t count) {
+                std::vector<float> out;
+                if (count >= kSmallest) {
+                    const std::lock_guard guard(lock);
+                    auto found = free.lower_bound(count);
+                    if (found != free.end() && found->first <= 2 * count) {
+                        // The newest of that size is the one most likely still in cache.
+                        found = std::prev(free.upper_bound(found->first));
+                        held -= found->first;
+                        out = std::move(found->second);
+                        free.erase(found);
+                    }
+                }
+                out.resize(count);
+                return out;
+            }
+
+            void Give(std::vector<float> &&buffer) {
+                const std::size_t capacity = buffer.capacity();
+                if (capacity < kSmallest || capacity > kLimit) {
+                    return;
+                }
+                const std::lock_guard guard(lock);
+                while (held + capacity > kLimit) {
+                    held -= free.begin()->first;
+                    free.erase(free.begin());
+                }
+                held += capacity;
+                free.emplace(capacity, std::move(buffer));
+            }
+        };
+
         struct Storage {
             std::vector<float> host; // the values on the CPU, else the download cache
             void *memory = nullptr;
@@ -21,6 +68,8 @@ namespace Ct {
             ~Storage() {
                 if (memory != nullptr) {
                     gpu->Free(memory, bytes);
+                } else {
+                    HostCache::Instance().Give(std::move(host));
                 }
             }
         };
@@ -46,7 +95,7 @@ namespace Ct {
                 out.storage_ = std::make_shared<Storage>();
                 const auto count = static_cast<std::size_t>(CheckedNumel(shape));
                 if (device == Device::Cpu) {
-                    out.storage_->host.resize(count);
+                    out.storage_->host = HostCache::Instance().Take(count);
                 } else {
                     out.storage_->gpu = &BackendFor(device);
                     out.storage_->bytes = std::max<std::size_t>(count, 1) * sizeof(float);
@@ -374,7 +423,22 @@ namespace Ct {
         Require(Dim() >= 1 && down.Dim() == 2 && up.Dim() == 2 && up.Size(0) == 2 * down.Size(1), "Ct: SwiGLUMlp weights do not agree");
         const std::int64_t hidden = down.Size(1), rows = Product(shape_, 0, Dim() - 1);
         const Tensor raised = MatMulTransposed(up).Reshape({rows, 2 * hidden});
-        const Tensor gated = raised.Narrow(1, 0, hidden).Silu() * raised.Narrow(1, hidden, hidden);
+        Tensor gated;
+        if (device_ == Device::Cpu) {
+            gated = Operation::Make({rows, hidden}, device_);
+            const float *from = raised.Data().data();
+            float *to = gated.storage_->host.data();
+            detail::RunCpuRows(static_cast<std::int32_t>(rows), 8 * hidden, [=](std::int32_t first, std::int32_t last) {
+                for (std::int64_t row = first; row < last; ++row) {
+                    const float *x = from + row * 2 * hidden;
+                    for (std::int64_t at = 0; at < hidden; ++at) {
+                        to[row * hidden + at] = x[at] / (1.0f + std::exp(-x[at])) * x[hidden + at];
+                    }
+                }
+            });
+        } else {
+            gated = raised.Narrow(1, 0, hidden).Silu() * raised.Narrow(1, hidden, hidden);
+        }
         Shape shape = shape_;
         shape.back() = down.Size(0);
         const Tensor out = gated.MatMulTransposed(down).Reshape(shape);
@@ -522,6 +586,32 @@ namespace Ct {
     Tensor Tensor::BlendSum(const std::vector<Tensor> &streams, const Tensor &offsets) {
         const auto count = static_cast<std::int64_t>(streams.size());
         Require(count > 0 && offsets.Dim() == 2 && offsets.Size(0) == count, "Ct: BlendSum needs one offset row per stream");
+        const Shape &shape = streams.front().shape_;
+        const bool alike = std::all_of(streams.begin(), streams.end(), [&](const Tensor &part) { return part.shape_ == shape && part.device_ == Device::Cpu; });
+        if (alike && offsets.device_ == Device::Cpu && shape.back() == offsets.Size(1)) {
+            // The same products and sums as below, without a temporary per stream.
+            const std::int64_t width = offsets.Size(1), rows = streams.front().Numel() / width;
+            Tensor out = Operation::Make(shape, Device::Cpu);
+            float *to = out.storage_->host.data();
+            const float *offset = offsets.Data().data();
+            std::vector<const float *> from;
+            for (const Tensor &part : streams) {
+                from.push_back(part.Data().data());
+            }
+            detail::RunCpuRows(static_cast<std::int32_t>(rows), 2 * count * width, [&](std::int32_t first, std::int32_t last) {
+#pragma clang fp contract(off)
+                for (std::int64_t row = first; row < last; ++row) {
+                    float *__restrict sum = to + row * width;
+                    for (std::size_t stream = 0; stream < from.size(); ++stream) {
+                        const float *part = from[stream] + row * width, *scale = offset + static_cast<std::int64_t>(stream) * width;
+                        for (std::int64_t at = 0; at < width; ++at) {
+                            sum[at] = stream == 0 ? part[at] * (scale[at] + 1.0f) : sum[at] + part[at] * (scale[at] + 1.0f);
+                        }
+                    }
+                }
+            });
+            return out;
+        }
         Tensor out;
         for (std::int64_t at = 0; at < count; ++at) {
             const Tensor part = streams[static_cast<std::size_t>(at)] * (offsets.Narrow(0, at, 1) + 1.0f);

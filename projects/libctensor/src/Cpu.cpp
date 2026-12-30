@@ -12,9 +12,20 @@
 #include <thread>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(_WIN32)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
+
 #if defined(__clang__)
 // Kernels declare one signature for every kernel; most leave some inputs unused.
 #pragma clang diagnostic ignored "-Wunused-parameter"
+// The vector type only crosses inlined functions.
+#pragma clang diagnostic ignored "-Wpsabi"
 #define CT_REASSOCIATE _Pragma("clang fp reassociate(on)")
 #else
 #define CT_REASSOCIATE
@@ -32,16 +43,43 @@ namespace Ct::detail {
 #define CT_PARAMS const Params &
 #define CT_IN const float *
 #define CT_OUT float *
-#define CT_KERNEL(name) static void name(CT_PARAMS p, CT_IN a, CT_IN b, CT_IN c, CT_IN d, CT_IN e, CT_OUT out, std::int32_t i)
-#include "Kernels.inl"
-#undef CT_KERNEL
 
-    using Function = void (*)(const Params &, const float *, const float *, const float *, const float *, const float *, float *, std::int32_t);
-    static constexpr Function kKernels[] = {
-#define CT_ENTRY(name) name,
-        CT_KERNEL_LIST(CT_ENTRY)
-#undef CT_ENTRY
-    };
+    using F8 = float __attribute__((vector_size(32)));
+    using I8 = std::int32_t __attribute__((vector_size(32)));
+    // Queries that share one packed set of keys; windows drift apart, so they take fewer.
+    static constexpr int AttentionBlock(int radius) { return radius < 0 ? 48 : 12; }
+    using Range = void (*)(const Params &, const float *, const float *, const float *, const float *, const float *, float *, std::int32_t, std::int32_t);
+
+    namespace base {
+#include "CpuKernels.inl"
+    } // namespace base
+
+#if defined(__x86_64__) || defined(_M_X64)
+#pragma clang attribute push(__attribute__((target("avx2,fma,tune=haswell"))), apply_to = function)
+    namespace avx2 {
+#include "CpuKernels.inl"
+    } // namespace avx2
+#pragma clang attribute pop
+
+    __attribute__((target("xsave"))) static bool HasAvx2() {
+        int leaf1[4] = {}, leaf7[4] = {};
+#if defined(_WIN32)
+        __cpuidex(leaf1, 1, 0);
+        __cpuidex(leaf7, 7, 0);
+#else
+        __cpuid_count(1, 0, leaf1[0], leaf1[1], leaf1[2], leaf1[3]);
+        __cpuid_count(7, 0, leaf7[0], leaf7[1], leaf7[2], leaf7[3]);
+#endif
+        const bool fma = (leaf1[2] & (1 << 12)) != 0, osxsave = (leaf1[2] & (1 << 27)) != 0;
+        return fma && osxsave && (leaf7[1] & (1 << 5)) != 0 && (_xgetbv(0) & 6) == 6;
+    }
+    static const Range *const kTable = HasAvx2() ? avx2::kRanges : base::kRanges;
+#else
+    static const Range *const kTable = base::kRanges;
+#endif
+
+    // Waking the workers costs more than this much arithmetic.
+    static constexpr std::int64_t kInlineWork = 1 << 18;
 
     // Persistent workers; one job at a time, its caller working beside them.
     class Pool {
@@ -124,18 +162,30 @@ namespace Ct::detail {
     };
 
     void RunCpu(Kernel kernel, const Params &params, const Inputs &inputs, void *out, std::int32_t items, std::int64_t cost) {
-        const Function function = kKernels[static_cast<std::size_t>(kernel)];
+        const Range range = kTable[static_cast<std::size_t>(kernel)];
+        const std::int64_t work = static_cast<std::int64_t>(items) * cost;
+        if (kernel == Kernel::ct_matmul) {
+            items = (params.n[0] + base::kMatRows - 1) / base::kMatRows * ((params.n[1] + 15) / 16);
+        } else if (kernel == Kernel::ct_attention) {
+            const int block = AttentionBlock(params.n[4]);
+            items = items / params.n[0] * ((params.n[0] + block - 1) / block);
+        }
         const auto in = [&](std::size_t at) { return static_cast<const float *>(inputs[at]); };
         const auto body = [&](std::int32_t first, std::int32_t last) {
-            for (std::int32_t item = first; item < last; ++item) {
-                function(params, in(0), in(1), in(2), in(3), in(4), static_cast<float *>(out), item);
-            }
+            range(params, in(0), in(1), in(2), in(3), in(4), static_cast<float *>(out), first, last);
         };
-        // Waking the workers costs more than this much arithmetic.
-        if (static_cast<std::int64_t>(items) * cost < (1 << 16)) {
+        if (work < kInlineWork) {
             body(0, items);
         } else {
             Pool::Instance().Run(items, body);
+        }
+    }
+
+    void RunCpuRows(std::int32_t rows, std::int64_t cost, const std::function<void(std::int32_t, std::int32_t)> &body) {
+        if (rows * cost < kInlineWork) {
+            body(0, rows);
+        } else {
+            Pool::Instance().Run(rows, body);
         }
     }
 } // namespace Ct::detail
