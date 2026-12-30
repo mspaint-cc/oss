@@ -442,6 +442,7 @@ namespace Fae {
         const auto flow = config.Get("input_flow") > 0 ? FlowCodes(graph) : std::vector<std::array<std::uint8_t, kFlowFields>>();
 
         Sample document;
+        std::vector<std::uint64_t> engram_keys; // [symbols]
         std::vector<std::size_t> token_symbol; // [tokens] the symbol each piece spells
         for (std::size_t at = 0; at < symbols; ++at) {
             const std::string &symbol = graph.sequence[at];
@@ -449,7 +450,7 @@ namespace Fae {
             if (keyed) {
                 const bool syntax = !symbol.empty() && symbol != "\"" &&
                                     (IsScriptKeyword(symbol) || !(std::isalnum(static_cast<unsigned char>(symbol[0])) || symbol[0] == '_'));
-                document.engram_keys.push_back(
+                engram_keys.push_back(
                     local >= 0                                      ? 1ull
                     : symbol == "\""                                ? 2ull
                     : syntax || vocab.engram_names.contains(symbol) ? FeatureHash(symbol)
@@ -512,14 +513,16 @@ namespace Fae {
                 }
             }
         }
-        const std::vector<float> scope_angles =
-            rotated ? ScopeAngles(graph, config.Get("width") / config.Get("heads") / 2, blocks, config.Get("scope_graded") > 0) : std::vector<float>();
+        const auto scope_angles = std::make_shared<const std::vector<float>>(
+            rotated ? ScopeAngles(graph, config.Get("width") / config.Get("heads") / 2, blocks, config.Get("scope_graded") > 0) : std::vector<float>()
+        );
+        const auto shared_keys = std::make_shared<const std::vector<std::uint64_t>>(std::move(engram_keys));
 
         std::vector<Sample> windows;
         for (std::size_t window = 0; window < starts.size(); ++window) {
             Sample part;
             part.scope_angles = scope_angles;
-            part.engram_keys = document.engram_keys;
+            part.engram_keys = shared_keys;
             std::vector<std::int32_t> compact(variables, -1);
             bool targeted = false;
             const auto begin = static_cast<std::size_t>(starts[window]);

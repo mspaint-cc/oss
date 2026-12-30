@@ -135,3 +135,30 @@ TEST_CASE("Initialisers and loop iterators read the outer name", "[fae][graph]")
     REQUIRE(counts == std::vector<std::pair<std::string, std::int64_t>>{
         {"next", 2}, {"pairs", 2}, {"part", 2}, {"part", 2}, {"skill", 2}, {"skill", 8}});
 }
+
+// Occurrences per declared local, in declaration order.
+static std::vector<std::int64_t> Occurrences(const std::string &source) {
+    std::vector<std::int64_t> counts;
+    for (const Fae::GraphVariable &variable : Fae::ExtractGraph(Fae::LexLuau(source)).variables) {
+        counts.push_back(variable.occurrences);
+    }
+    return counts;
+}
+
+TEST_CASE("A condition's local is visible only in the block it guards", "[fae][graph]") {
+    using Counts = std::vector<std::int64_t>;
+    CHECK(Occurrences("local x = 1 if local x = x then print(x) else print(x) end print(x)") == Counts{4, 2});
+    CHECK(Occurrences("local x = 1 if const x = 2 then print(x) elseif local y = x then print(y, x) end print(x)") == Counts{4, 2, 2});
+    CHECK(Occurrences("local x = 1 while local x = x do print(x) end print(x)") == Counts{3, 2});
+    CHECK(Occurrences("local x = 1 local y = if local x = x then x elseif local z = x then z else x print(x, y)") == Counts{5, 2, 2, 2});
+}
+
+TEST_CASE("A parenthesis after a value that cannot be called starts a statement", "[fae][graph]") {
+    using Counts = std::vector<std::int64_t>;
+    for (const char *value : {"1", "nil", "true", "'s'", "{}", "function() end"}) {
+        CHECK(Occurrences("local a = " + std::string(value) + " (function() a = 2 end)() return a") == Counts{3});
+    }
+    // A call's string or table argument can be called again, so `b` still reads the outer `a`.
+    CHECK(Occurrences("local a = 1 local a = f 'x' (a) return a") == Counts{2, 2});
+    CHECK(Occurrences("local a = 1 local a = f {} (a) return a") == Counts{2, 2});
+}

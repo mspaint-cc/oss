@@ -6,6 +6,7 @@
 #include "VariableGraph.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -59,9 +60,10 @@ namespace Fae {
         std::vector<std::int32_t> pieces, locals; // [tokens]; locals: index into `variables`, -1 = none
         std::vector<std::int8_t> kinds;           // [tokens] 0 first piece, 1 continuation, 2 string, 3 hidden
         std::vector<std::int32_t> scopes;         // [tokens] function or block id, empty without scope rotation
-        std::vector<float> scope_angles;          // per scope id, cos then sin of each plane
+        // Per scope id, cos then sin of each plane; one copy shared by the script's windows.
+        std::shared_ptr<const std::vector<float>> scope_angles;
         std::vector<std::uint8_t> structure, flow;
-        std::vector<std::uint64_t> engram_keys;  // [symbols]
+        std::shared_ptr<const std::vector<std::uint64_t>> engram_keys; // [symbols of the script], shared likewise
         std::vector<std::int32_t> engram_symbol; // [tokens]
         std::vector<Local> variables;
     };

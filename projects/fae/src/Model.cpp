@@ -825,9 +825,9 @@ namespace Fae {
             // Row 0 is the identity rotation, for padding and for windows without scope ids.
             std::vector<float> table(static_cast<std::size_t>(head), 0.0f);
             std::fill(table.begin(), table.begin() + head / 2, 1.0f);
-            if (!sample.scope_angles.empty()) {
-                const auto functions = static_cast<std::int64_t>(sample.scope_angles.size()) / head;
-                table.insert(table.end(), sample.scope_angles.begin(), sample.scope_angles.end());
+            if (sample.scope_angles && !sample.scope_angles->empty()) {
+                const auto functions = static_cast<std::int64_t>(sample.scope_angles->size()) / head;
+                table.insert(table.end(), sample.scope_angles->begin(), sample.scope_angles->end());
                 for (std::size_t at = 0; at < sample.scopes.size(); ++at) {
                     angle[at] = sample.scopes[at] < functions ? 1 + sample.scopes[at] : 0;
                 }
@@ -839,8 +839,8 @@ namespace Fae {
         if (engram_table.Defined()) {
             const std::int64_t buckets = config.Get("engram_buckets");
             std::vector<std::int64_t> ids(size * kEngramReads, 0);
-            const bool keyed = !sample.engram_keys.empty();
-            const auto symbols = static_cast<std::int64_t>(sample.engram_keys.size());
+            const bool keyed = sample.engram_keys && !sample.engram_keys->empty();
+            const auto symbols = keyed ? static_cast<std::int64_t>(sample.engram_keys->size()) : 0;
             // Each token hashes the two and three symbols on either side of it; past either end reads as all ones.
             for (std::int64_t at = 0; at < length; ++at) {
                 std::size_t read = static_cast<std::size_t>(at) * kEngramReads;
@@ -850,7 +850,7 @@ namespace Fae {
                     for (std::int64_t order = 1; order <= 3; ++order) {
                         const std::int64_t other = (keyed ? own : at) + side * order;
                         const std::uint64_t seen =
-                            keyed ? (other >= 0 && other < symbols ? sample.engram_keys[static_cast<std::size_t>(other)] : ~0ull)
+                            keyed ? (other >= 0 && other < symbols ? (*sample.engram_keys)[static_cast<std::size_t>(other)] : ~0ull)
                                   : (other >= 0 && other < length ? static_cast<std::uint64_t>(sample.pieces[static_cast<std::size_t>(other)]) : ~0ull);
                         hash = (hash ^ seen) * 0x100000001b3ull;
                         hash ^= hash >> 29;

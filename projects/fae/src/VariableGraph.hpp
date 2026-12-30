@@ -55,12 +55,6 @@ struct GraphVariable {
     /// Identifier or string evidence a name can be copied from.
     std::vector<GraphEvidence> evidence;
     std::vector<std::int64_t> neighbours;
-    /// Token stream of the function body a function local or parameter belongs to, locals
-    /// blanked (`p0..` parameters, `@` the function, `$` other locals).
-    std::vector<std::string> body;
-    /// Per occurrence (first `kWindowOccurrences`), the 2 * kWindowRadius + 1 symbols centred on
-    /// it, blanked like the n-grams; "" past the document edge.
-    std::vector<std::vector<std::string>> windows;
     /// Name candidates read off the code (`kAnchorTypes` kind, parts), at most kMaxAnchors.
     std::vector<std::pair<std::int32_t, NameParts>> anchors;
     /// Per anchor, the source text it was read from as written (`Players`, `PlayerData`).
@@ -73,12 +67,10 @@ struct GraphVariable {
 inline constexpr std::int32_t kAnchorTypes = 9;
 inline constexpr std::size_t kMaxAnchors = 8;
 
-inline constexpr std::int64_t kWindowRadius = 16;
-inline constexpr std::size_t kWindowOccurrences = 16;
 
 struct DocumentGraph {
     std::vector<GraphVariable> variables;
-    /// Every document symbol, blanked like the windows with no variable as `@` (hidden locals
+    /// Every document symbol; a local reads as its name if it keeps one, else as a blank (hidden locals
     /// are `$`), and per symbol the local it names (-1 for anything else).
     std::vector<std::string> sequence;
     std::vector<std::int32_t> sequence_variable;

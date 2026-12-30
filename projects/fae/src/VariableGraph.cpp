@@ -163,6 +163,35 @@ std::size_t ExpressionEnd(const std::vector<Item>& items, std::size_t begin,
     return items.size();
 }
 
+// The `local`/`const` of `if local x = e`, `elseif local x = e` or `while local x = e`.
+bool ConditionBinding(const std::vector<Item>& items, std::size_t at) {
+    return at > 0 && (IsKeyword(items[at], "local") || IsKeyword(items[at], "const"))
+        && (IsKeyword(items[at - 1], "if") || IsKeyword(items[at - 1], "elseif") || IsKeyword(items[at - 1], "while"));
+}
+
+// Whether the operand ending before `at` cannot be called, so a `(` there starts the next statement.
+bool Uncallable(const std::vector<Item>& items, std::size_t at) {
+    std::size_t last = at - 1;
+    const Item& item = items[last];
+    if (item.kind == ItemKind::Number || IsKeyword(item, "nil") || IsKeyword(item, "true") || IsKeyword(item, "false")
+        || IsKeyword(item, "end") || IsOp(item, "...")) {
+        return true;
+    }
+    // A string or table is a value, unless it was a call's argument: `f "x" (y)`, `f {} (y)`.
+    if (IsOp(item, "}")) {
+        for (std::int64_t depth = 0; last > 0; --last) {
+            depth += IsOp(items[last], "}") ? 1 : IsOp(items[last], "{") ? -1 : 0;
+            if (depth == 0) {
+                break;
+            }
+        }
+    } else if (item.kind != ItemKind::String) {
+        return false;
+    }
+    return last == 0 || (items[last - 1].kind != ItemKind::Name && !ClosesBlock(items[last - 1])
+        && items[last - 1].kind != ItemKind::String);
+}
+
 // `if` after an operator or `return` is an if-expression: `then`/`else` without `end`.
 bool IfExpression(const std::vector<Item>& items, std::size_t at) {
     if (at == 0) {
@@ -305,7 +334,7 @@ std::size_t StatementEnd(const std::vector<Item>& items, std::size_t begin) {
             || (choices > 0 && (IsKeyword(item, "then") || IsKeyword(item, "elseif") || IsKeyword(item, "else")));
         choices += starts ? 1 : choice && IsKeyword(item, "else") ? -1 : 0;
         branch = choice && !starts && !IsKeyword(item, "elseif") ? at : branch;
-        if (depth == 0 && at > begin && !choice) {
+        if (depth == 0 && at > begin && !choice && !ConditionBinding(items, at)) {
             const Item& previous = items[at - 1];
             const bool operand = previous.kind == ItemKind::Name || previous.kind == ItemKind::Number
                 || previous.kind == ItemKind::String || ClosesBlock(previous) || IsKeyword(previous, "end")
@@ -315,6 +344,7 @@ std::size_t StatementEnd(const std::vector<Item>& items, std::size_t begin) {
             const bool carried = (item.kind == ItemKind::Op && !IsOp(item, "("))
                 || IsKeyword(item, "and") || IsKeyword(item, "or");
             if (StartsStatement(item) || IsOp(item, ";") || (operand && (item.kind == ItemKind::Name || IsKeyword(item, "function")))
+                || (IsOp(item, "(") && Uncallable(items, at))
                 || (item.line != previous.line && operand && !carried)) {
                 return at;
             }
@@ -346,7 +376,11 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
     std::vector<Pending> pending;
     std::size_t params_at = items.size();
     std::vector<std::size_t> closes;  // `repeat` scopes end after their `until` condition
-    std::vector<bool> ifs;  // open `if`s, innermost last: true for an if-expression
+    // `bound`: a condition binding awaits its `then`; `scoped`: an if-expression opened a scope for it.
+    struct Choice {
+        bool expression = false, bound = false, scoped = false;
+    };
+    std::vector<Choice> ifs;  // open `if`s, innermost last
     std::size_t branch = items.size();  // last `then`/`else` of an if-expression; an `if` right after it is one too
     std::vector<bool> if_scopes(1, false);  // per scope, whether an `if` statement's `end` closes it
     std::int64_t declared = 0, loop_do = 0;
@@ -461,10 +495,19 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
                 continue;
             }
             const std::size_t first = pending.size(), cursor = declare_list(at + 1, false);
-            const std::size_t activate =
+            std::size_t activate =
                 cursor < items.size() && IsOp(items[cursor], "=") ? StatementEnd(items, cursor + 1) : cursor;
+            std::size_t scope = scopes.size() - 1;
+            // A condition binding lives in the block its `then` or `do` opens, not around the statement.
+            if (ConditionBinding(items, at)) {
+                ++activate;
+                ++scope;
+                if (!IsKeyword(items[at - 1], "while") && !ifs.empty()) {
+                    ifs.back().bound = true;
+                }
+            }
             for (std::size_t waiting = first; waiting < pending.size(); ++waiting) {
-                pending[waiting].scope = scopes.size() - 1;
+                pending[waiting].scope = scope;
                 pending[waiting].activate = activate;
             }
         } else if (item.text == "function") {
@@ -494,14 +537,23 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
         } else if (item.text == "until") {
             closes.push_back(StatementEnd(items, at + 1));
         } else if (item.text == "if") {
-            ifs.push_back(IfExpression(items, at) || (at > 0 && branch == at - 1));
+            ifs.push_back({IfExpression(items, at) || (at > 0 && branch == at - 1)});
         } else if (item.text == "end") {
             if (if_scopes.back() && !ifs.empty()) {
                 ifs.pop_back();
             }
             pop();
-        } else if (!ifs.empty() && ifs.back()) {
+        } else if (!ifs.empty() && ifs.back().expression) {
+            Choice& choice = ifs.back();
             branch = item.text == "then" || item.text == "else" ? at : branch;
+            if (item.text == "then" && choice.bound) {
+                push();
+                choice.bound = false;
+                choice.scoped = true;
+            } else if (choice.scoped && (item.text == "elseif" || item.text == "else")) {
+                pop();
+                choice.scoped = false;
+            }
             if (item.text == "else") {
                 ifs.pop_back();
             }
@@ -1088,37 +1140,6 @@ struct Builder {
         return "expr";
     }
 
-    // The body after the parameter list closing at `close` as a token stream: parameters
-    // `p0..`, the function itself `@`, other locals `$`, strings `"`, numbers as written.
-    std::vector<std::string> BodyView(std::int64_t function, const std::vector<std::int64_t>& params,
-                                      std::size_t close) const {
-        std::vector<std::string> symbols;
-        std::int64_t depth = 1;
-        for (std::size_t at = close + 1; at < items.size(); ++at) {
-            const Item& item = items[at];
-            if (IsKeyword(item, "function") || IsKeyword(item, "do") || (IsKeyword(item, "if") && !Fae::IfExpression(items, at))
-                || IsKeyword(item, "repeat")) {
-                ++depth;
-            } else if ((IsKeyword(item, "end") || IsKeyword(item, "until")) && --depth == 0) {
-                break;
-            }
-            const bool member = IsOp(items[at - 1], ".") || IsOp(items[at - 1], ":");
-            const std::int64_t local = item.kind == ItemKind::Name && !member ? Lookup(item) : -1;
-            if (local >= 0) {
-                const auto found = std::find(params.begin(), params.end(), local);
-                symbols.push_back(Named(local)            ? item.text
-                                  : local == function     ? "@"
-                                  : found == params.end() ? "$"
-                                                          : "p" + std::to_string(found - params.begin()));
-            } else if (item.kind == ItemKind::String) {
-                symbols.push_back("\"");
-            } else {
-                symbols.push_back(item.text);
-            }
-        }
-        return symbols;
-    }
-
     // A function-valued local is named for what its body does: the fields, methods,
     // globals and strings it touches, what it returns, its arity and control flow.
     void FunctionBodies() {
@@ -1139,25 +1160,12 @@ struct Builder {
             }
             std::size_t close = open + 1;
             std::int64_t arity = 0;
-            std::vector<std::int64_t> params;
             for (; close < items.size() && !IsOp(items[close], ")"); ++close) {
                 arity += items[close].kind == ItemKind::Name || IsOp(items[close], "...");
-                if (items[close].kind == ItemKind::Name
-                    && (IsOp(items[close - 1], "(") || IsOp(items[close - 1], ","))) {
-                    params.push_back(Lookup(items[close]));
-                }
-            }
-            const std::vector<std::string> body = BodyView(id, params, close);
-            for (const std::int64_t param : params) {
-                if (param >= 0) {
-                    std::vector<std::string>& target = graph.variables[static_cast<std::size_t>(param)].body;
-                    target.insert(target.end(), body.begin(), body.end());
-                }
             }
             if (id < 0) {
                 continue;
             }
-            graph.variables[static_cast<std::size_t>(id)].body = body;
             Feature(id, "fn_arity:" + std::to_string(arity));
             std::int64_t depth = 1;
             bool returned = false;
@@ -1215,7 +1223,6 @@ struct Builder {
             }
             ++graph.variables[static_cast<std::size_t>(id)].occurrences;
             NGrams(id, at);
-            Window(id, at);
             if (IsDeclarationSite(at)) {
                 continue;
             }
@@ -1402,21 +1409,6 @@ struct Builder {
         }
         return IsKeyword(before, "return") || IsKeyword(before, "and") || IsKeyword(before, "or") || IsKeyword(before, "not")
             || IsKeyword(before, "in");
-    }
-
-    // ponytail: first kWindowOccurrences occurrences only; sample over all if late uses matter.
-    void Window(std::int64_t id, std::size_t at) {
-        auto& windows = graph.variables[static_cast<std::size_t>(id)].windows;
-        if (windows.size() == kWindowOccurrences) {
-            return;
-        }
-        std::vector<std::string>& window = windows.emplace_back();
-        for (std::int64_t offset = -kWindowRadius; offset <= kWindowRadius; ++offset) {
-            const std::int64_t position = static_cast<std::int64_t>(at) + offset;
-            window.push_back(position >= 0 && position < static_cast<std::int64_t>(items.size())
-                                 ? Symbol(id, static_cast<std::size_t>(position))
-                                 : std::string());
-        }
     }
 
     // Left, right and centred token windows of one to three tokens.
