@@ -644,17 +644,40 @@ namespace Ct {
         return out;
     }
 
-    // Repeats of one cell must accumulate, which a parallel kernel would race on: the sum is built on the host.
+    // Repeats of one cell must accumulate, which a parallel kernel would race on: they are summed on the host first.
     Tensor Tensor::AddAt(const Tensor &rows, const Tensor &cols, const Tensor &values) const {
         Require(Dim() == 2 && rows.Numel() == values.Numel() && cols.Numel() == values.Numel(), "Ct: AddAt sizes differ");
-        std::vector<float> delta(static_cast<std::size_t>(Numel()), 0.0f);
+        std::map<std::pair<std::int64_t, std::int64_t>, float> cells;
         const std::vector<float> &row = rows.Data(), &col = cols.Data(), &value = values.Data();
         for (std::size_t at = 0; at < value.size(); ++at) {
             const auto r = static_cast<std::int64_t>(row[at]), c = static_cast<std::int64_t>(col[at]);
             Require(r >= 0 && r < Size(0) && c >= 0 && c < Size(1), "Ct: AddAt index out of range");
-            delta[static_cast<std::size_t>(r * Size(1) + c)] += value[at];
+            cells[{r, c}] += value[at];
         }
-        return *this + FromData(shape_, std::move(delta), device_);
+        std::vector<float> at_row, at_col, sums;
+        for (const auto &[cell, sum] : cells) {
+            at_row.push_back(static_cast<float>(cell.first));
+            at_col.push_back(static_cast<float>(cell.second));
+            sums.push_back(sum);
+        }
+        const auto count = static_cast<std::int64_t>(sums.size());
+        const Tensor row_ids = FromData({count}, std::move(at_row), device_), col_ids = FromData({count}, std::move(at_col), device_);
+        const Tensor added = FromData({count}, std::move(sums), device_);
+        Tensor out = Narrow(0, 0, Size(0));
+        Params params;
+        params.n[0] = static_cast<std::int32_t>(Size(1));
+        Operation::Run(Kernel::ct_scatter_add, params, {this, &row_ids, &col_ids, &added}, out, count, 4);
+        return out;
+    }
+
+    Tensor Tensor::TopK(std::int64_t count) const {
+        Require(Dim() == 2 && count >= 1 && count <= 32 && count <= Size(1), "Ct: TopK takes 1 to 32 values of a matrix's rows");
+        Params params;
+        params.n[0] = static_cast<std::int32_t>(Size(1));
+        params.n[1] = static_cast<std::int32_t>(count);
+        Tensor out = Operation::Make({Size(0), 2 * count}, device_);
+        Operation::Run(Kernel::ct_topk, params, {this}, out, Size(0), 2 * Size(1));
+        return out;
     }
 
     RowIndex RowIndex::Prepare(const std::vector<std::int64_t> &indices, std::int64_t rows) {

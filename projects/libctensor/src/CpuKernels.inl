@@ -385,6 +385,8 @@ static constexpr Range kRanges[] = {
     Attention,
     Each<ct_sequence_conv>,
     Each<ct_rotate>,
+    Each<ct_topk>,
+    Each<ct_scatter_add>,
 };
 
 #undef CT_RANGE

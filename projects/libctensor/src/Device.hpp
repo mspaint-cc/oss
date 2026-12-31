@@ -23,7 +23,9 @@
     X(ct_quantize_rows)                                                                                                                                        \
     X(ct_attention)                                                                                                                                            \
     X(ct_sequence_conv)                                                                                                                                        \
-    X(ct_rotate)
+    X(ct_rotate)                                                                                                                                               \
+    X(ct_topk)                                                                                                                                                 \
+    X(ct_scatter_add)
 
 namespace Ct::detail {
     enum class Kernel {

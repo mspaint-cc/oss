@@ -227,3 +227,34 @@ CT_KERNEL(ct_rotate) {
     out[row * width + pair] = x * cosine - y * sine;
     out[row * width + middle + pair] = y * cosine + x * sine;
 }
+
+// One row of n[0] values per item; its n[1] (at most 32) largest, then their columns. Equal values keep column order.
+CT_KERNEL(ct_topk) {
+    const int columns = p.n[0], count = p.n[1], start = i * columns;
+    float best[32], floor = -3.402823e38f;
+    int where[32], held = 0;
+    for (int column = 0; column < columns; ++column) {
+        const float value = a[start + column];
+        if (held == count && !(value > floor)) {
+            continue;
+        }
+        int at = held < count ? held++ : count - 1;
+        for (; at > 0 && value > best[at - 1]; --at) {
+            best[at] = best[at - 1];
+            where[at] = where[at - 1];
+        }
+        best[at] = value;
+        where[at] = column;
+        floor = best[held - 1];
+    }
+    for (int rank = 0; rank < count; ++rank) {
+        out[i * 2 * count + rank] = best[rank];
+        out[i * 2 * count + count + rank] = (float)where[rank];
+    }
+}
+
+// One distinct cell (b row, c column) per item: out = a + d there; `out` already holds a. n: columns.
+CT_KERNEL(ct_scatter_add) {
+    const int cell = (int)b[i] * p.n[0] + (int)c[i];
+    out[cell] = a[cell] + d[i];
+}

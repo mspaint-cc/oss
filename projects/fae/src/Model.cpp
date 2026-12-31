@@ -1680,7 +1680,6 @@ namespace Fae {
         const std::int64_t columns = state.vocabulary;
         constexpr std::size_t kChunk = 4096;
         const auto keep = static_cast<std::size_t>(std::min(beam + 1, columns));
-        std::vector<std::int64_t> order(static_cast<std::size_t>(columns));
         for (std::int64_t position = 0; position <= kRunawaySteps && !live.empty(); ++position) {
             std::vector<std::vector<Hypothesis>> expanded(sample.variables.size());
             for (std::size_t first = 0; first < live.size(); first += kChunk) {
@@ -1692,18 +1691,14 @@ namespace Fae {
                     prefixes.emplace_back(live[at].rows);
                 }
                 const Tensor probabilities = (state.Logits(states, state.PrepareSteps(local, prefixes, batch), memory) + state.vocab_mask).Softmax(1);
-                const std::vector<float> &values = probabilities.Data();
+                const Tensor best = probabilities.TopK(static_cast<std::int64_t>(keep));
+                const std::vector<float> &values = best.Data();
                 for (std::size_t at = first; at < last; ++at) {
                     const Hypothesis &hypothesis = live[at];
-                    const float *line = values.data() + (at - first) * static_cast<std::size_t>(columns);
-                    std::iota(order.begin(), order.end(), std::int64_t{0});
-                    std::partial_sort(
-                        order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keep), order.end(),
-                        [&](std::int64_t left, std::int64_t right) { return line[left] > line[right]; }
-                    );
+                    const float *line = values.data() + (at - first) * 2 * keep;
                     for (std::size_t rank = 0; rank < keep; ++rank) {
-                        const std::int64_t column = order[rank];
-                        const double score = hypothesis.score + std::log(std::max(static_cast<double>(line[column]), 1e-30));
+                        const auto column = static_cast<std::int64_t>(line[keep + rank]);
+                        const double score = hypothesis.score + std::log(std::max(static_cast<double>(line[rank]), 1e-30));
                         if (column == kPieceEos) {
                             if (!hypothesis.rows.empty()) {
                                 finished[static_cast<std::size_t>(hypothesis.local)].push_back({state.vocab.Decode(hypothesis.rows), score});

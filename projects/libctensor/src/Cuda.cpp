@@ -5,6 +5,8 @@
 #include "Device.hpp"
 #include "Library.hpp"
 
+#include <bit>
+#include <cstring>
 #include <map>
 #include <memory>
 
@@ -20,6 +22,187 @@ struct Params { int n[16]; float f[4]; };
         if (i < items) name##_body(p, a, b, c, d, e, out, i);                              \
     }                                                                                     \
     __device__ void name##_body(const Params& p, CT_ARGS, int i)
+)CT";
+
+    // ct_attention for heads of 32: the fixed width keeps the running sum in registers, not scratch memory. With many
+    // keys a block of 256 threads tiles queries against keys. Both add each query's terms in the portable order.
+    static constexpr const char *kAttention32 = R"CT(
+__device__ void ct_attend32(const float* query, const float* b, const float* c, const float* mask, int first, int last,
+                            int stride, float scale, float* result, float& peak, float& total) {
+    for (int k = 0; k < 32; ++k) {
+        result[k] = 0.0f;
+    }
+    peak = -3.402823e38f;
+    total = 0.0f;
+    for (int s = first; s < last; ++s) {
+        const float* key = b + s * stride;
+        const float* value = c + s * stride;
+        float score = 0.0f;
+        for (int k = 0; k < 32; ++k) {
+            score += query[k] * key[k];
+        }
+        score = score * scale + mask[s];
+        if (score > peak) {
+            const float shrink = exp(peak - score);
+            total *= shrink;
+            for (int k = 0; k < 32; ++k) {
+                result[k] *= shrink;
+            }
+            peak = score;
+        }
+        const float weight = exp(score - peak);
+        total += weight;
+        for (int k = 0; k < 32; ++k) {
+            result[k] += weight * value[k];
+        }
+    }
+}
+extern "C" __global__ void ct_attention_32(const Params p, CT_ARGS, int items) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= items) {
+        return;
+    }
+    const int tokens = p.n[0], heads = p.n[1], keys = p.n[3], radius = p.n[4];
+    const int head = i % heads, token = (i / heads) % tokens, batch = i / (heads * tokens);
+    int first = 0, last = keys;
+    if (radius >= 0) {
+        first = token > radius ? token - radius : 0;
+        last = token + radius + 1 < keys ? token + radius + 1 : keys;
+    }
+    const int entry = (batch * keys * heads + head) * 32;
+    float result[32], peak, total;
+    ct_attend32(a + i * 32, b + entry, c + entry, d + (batch * heads + head) * keys, first, last, heads * 32, p.f[0], result, peak, total);
+    for (int k = 0; k < 32; ++k) {
+        out[i * 32 + k] = result[k] / total;
+    }
+}
+// 64 queries of one head against 32 keys at a time. Keys and values leave global memory once per 64 queries; scores,
+// weights and sums stay in shared memory and registers.
+extern "C" __global__ void ct_attention_32_shared(const Params p, CT_ARGS, int groups) {
+    __shared__ float queries[64][32];
+    __shared__ float near_keys[32][32];
+    __shared__ float near_values[32][32];
+    __shared__ float masks[32];
+    __shared__ float scores[64][32];
+    __shared__ float weights[64][32];
+    __shared__ float shrinks[64][32];
+    __shared__ float totals[64];
+    const int tokens = p.n[0], heads = p.n[1], keys = p.n[3], per = (tokens + 63) / 64;
+    const int head = blockIdx.x % heads, slot = blockIdx.x / heads, batch = slot / per, first = slot % per * 64;
+    const int count = tokens - first < 64 ? tokens - first : 64, stride = heads * 32;
+    const int entry = (batch * keys * heads + head) * 32, masked = (batch * heads + head) * keys;
+    const int t = threadIdx.x;
+    for (int at = t; at < 64 * 32; at += 256) {
+        queries[at / 32][at % 32] = at / 32 < count ? a[((batch * tokens + first + at / 32) * heads + head) * 32 + at % 32] : 0.0f;
+    }
+    // Scoring: 4 queries by 2 keys a thread. Softmax: a query a thread. Summing: 8 queries of one column a thread.
+    const int key0 = t % 16 * 2, query0 = t / 16 * 4, column = t % 32, owned = t / 32 * 8;
+    float peak = -3.402823e38f, total = 0.0f, sums[8] = {};
+    for (int base = 0; base < keys; base += 32) {
+        const int width = keys - base < 32 ? keys - base : 32;
+        for (int at = t; at < 32 * 32; at += 256) {
+            const int s = at / 32;
+            near_keys[s][at % 32] = s < width ? b[entry + (base + s) * stride + at % 32] : 0.0f;
+            near_values[s][at % 32] = s < width ? c[entry + (base + s) * stride + at % 32] : 0.0f;
+        }
+        if (t < width) {
+            masks[t] = d[masked + base + t];
+        }
+        __syncthreads();
+        float dot[4][2] = {};
+        for (int k = 0; k < 32; ++k) {
+            const float left[4] = {queries[query0][k], queries[query0 + 1][k], queries[query0 + 2][k], queries[query0 + 3][k]};
+            const float right[2] = {near_keys[key0][k], near_keys[key0 + 1][k]};
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 2; ++j) {
+                    dot[i][j] += left[i] * right[j];
+                }
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                scores[query0 + i][key0 + j] = dot[i][j];
+            }
+        }
+        __syncthreads();
+        if (t < count) {
+            for (int s = 0; s < width; ++s) {
+                const float score = scores[t][s] * p.f[0] + masks[s];
+                float shrink = 1.0f;
+                if (score > peak) {
+                    shrink = exp(peak - score);
+                    total *= shrink;
+                    peak = score;
+                }
+                const float weight = exp(score - peak);
+                total += weight;
+                shrinks[t][s] = shrink;
+                weights[t][s] = weight;
+            }
+            totals[t] = total;
+        }
+        __syncthreads();
+        for (int s = 0; s < width; ++s) {
+            const float value = near_values[s][column];
+            for (int j = 0; j < 8; ++j) {
+                sums[j] = fma(weights[owned + j][s], value, sums[j] * shrinks[owned + j][s]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int j = 0; j < 8; ++j) {
+        if (owned + j < count) {
+            out[((batch * tokens + first + owned + j) * heads + head) * 32 + column] = sums[j] / totals[owned + j];
+        }
+    }
+}
+)CT";
+
+    // ct_matmul tiled through shared memory: one block of 256 threads per 64 x 64 outputs, 4 x 4 a thread. Each output
+    // adds its terms in order, as the portable kernel does.
+    static constexpr const char *kTiledMatMul = R"CT(
+extern "C" __global__ void ct_matmul_tiled(const Params p, CT_ARGS, int tiles) {
+    __shared__ float left[16][68];
+    __shared__ float right[16][68];
+    const int rows = p.n[0], columns = p.n[1], terms = p.n[2], ar = p.n[3], ak = p.n[4], bc = p.n[5], bk = p.n[6];
+    const int per = p.n[7] > 0 ? p.n[7] : rows, across = (columns + 63) / 64, in_batch = (per + 63) / 64 * across;
+    const int batch = blockIdx.x / in_batch, at = blockIdx.x % in_batch;
+    const int row0 = at / across * 64, column0 = at % across * 64;
+    const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+    const float* x = a + batch * p.n[8];
+    const float* y = b + batch * p.n[9];
+    float total[4][4] = {};
+    for (int k0 = 0; k0 < terms; k0 += 16) {
+        for (int n = 0; n < 4; ++n) {
+            const int cell = threadIdx.x * 4 + n;
+            const int k = cell & 15, row = cell >> 4;
+            left[k][row] = k0 + k < terms && row0 + row < per ? x[(row0 + row) * ar + (k0 + k) * ak] : 0.0f;
+            // Neighbouring threads read neighbouring floats along whichever axis of b is contiguous.
+            const int bk0 = bk == 1 ? cell & 15 : cell >> 6, column = bk == 1 ? cell >> 4 : cell & 63;
+            right[bk0][column] = k0 + bk0 < terms && column0 + column < columns ? y[(column0 + column) * bc + (k0 + bk0) * bk] : 0.0f;
+        }
+        __syncthreads();
+        for (int k = 0; k < 16; ++k) {
+            const float l[4] = {left[k][ty * 4], left[k][ty * 4 + 1], left[k][ty * 4 + 2], left[k][ty * 4 + 3]};
+            const float r[4] = {right[k][tx * 4], right[k][tx * 4 + 1], right[k][tx * 4 + 2], right[k][tx * 4 + 3]};
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    total[i][j] += l[i] * r[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int row = row0 + ty * 4 + i;
+        for (int j = 0; j < 4; ++j) {
+            const int column = column0 + tx * 4 + j;
+            if (row < per && column < columns) {
+                out[(batch * per + row) * columns + column] = total[i][j];
+            }
+        }
+    }
+}
 )CT";
 
     static constexpr unsigned kGroup = 64;
@@ -42,6 +225,7 @@ struct Params { int n[16]; float f[4]; };
     class CudaLike : public Gpu {
       public:
         void *Allocate(std::size_t bytes) override {
+            bytes = Rounded(bytes);
             // Reusing a block is safe while everything runs on one in-order stream.
             if (const auto found = free_.find(bytes); found != free_.end()) {
                 void *memory = found->second;
@@ -56,7 +240,23 @@ struct Params { int n[16]; float f[4]; };
             return memory;
         }
 
-        void Free(void *memory, std::size_t bytes) override { free_.emplace(bytes, memory); }
+        void Free(void *memory, std::size_t bytes) override { free_.emplace(Rounded(bytes), memory); }
+
+        // Copies through pinned memory, so the copy queues behind earlier kernels instead of waiting for them.
+        void Upload(void *to, const void *from, std::size_t bytes) override {
+            Bind();
+            if (bytes > kStaging / 4) {
+                Check(CopyNow(to, from, bytes), "upload");
+                return;
+            }
+            if (staged_ + bytes > kStaging) {
+                Check(Synchronize(), "synchronisation");
+                staged_ = 0;
+            }
+            std::memcpy(staging_ + staged_, from, bytes);
+            Check(CopyQueued(to, staging_ + staged_, bytes), "upload");
+            staged_ += (bytes + 63) & ~std::size_t{63};
+        }
 
         void Launch(Kernel kernel, const Params &params, const Inputs &inputs, void *out, std::int32_t items) override {
             Bind();
@@ -70,14 +270,39 @@ struct Params { int n[16]; float f[4]; };
             }
             arguments[kInputs + 1] = &out;
             arguments[kInputs + 2] = &items;
-            const unsigned groups = (static_cast<unsigned>(items) + kGroup - 1) / kGroup;
-            Check(api_.launch(functions_[static_cast<std::size_t>(kernel)], groups, 1, 1, kGroup, 1, 1, 0, nullptr, arguments, nullptr), "kernel launch");
+            void *function = functions_[static_cast<std::size_t>(kernel)];
+            unsigned group = kGroup, groups = (static_cast<unsigned>(items) + kGroup - 1) / kGroup;
+            if (kernel == Kernel::ct_matmul) {
+                const std::int32_t rows = params.n[0], columns = params.n[1], per = params.n[7] > 0 ? params.n[7] : rows;
+                function = matmul_;
+                group = 256;
+                groups = static_cast<unsigned>(rows / per * ((per + 63) / 64) * ((columns + 63) / 64));
+            } else if (kernel == Kernel::ct_attention && params.n[2] == 32) {
+                const bool shared = params.n[4] < 0 && params.n[3] >= 256;
+                function = shared ? attention_shared_ : attention_;
+                const std::int32_t tokens = params.n[0];
+                groups = shared ? static_cast<unsigned>(items / tokens * ((tokens + 63) / 64)) : groups;
+                group = shared ? 256 : kGroup;
+            }
+            Check(api_.launch(function, groups, 1, 1, group, 1, 1, 0, nullptr, arguments, nullptr), "kernel launch");
         }
 
       protected:
         virtual int Malloc(void **memory, std::size_t bytes) = 0;
         virtual void Release(void *memory) = 0;
         virtual void Bind() {}
+        virtual int CopyNow(void *to, const void *from, std::size_t bytes) = 0;
+        virtual int CopyQueued(void *to, const void *from, std::size_t bytes) = 0;
+        virtual int Synchronize() = 0;
+
+        static constexpr std::size_t kStaging = std::size_t{1} << 24;
+        std::byte *staging_ = nullptr;
+
+        // A quarter of a power of two at least, so that tensors of nearly one size share buffers.
+        static std::size_t Rounded(std::size_t bytes) {
+            const std::size_t step = std::max<std::size_t>(std::bit_floor(bytes) / 4, 256);
+            return (bytes + step - 1) / step * step;
+        }
 
         static void Check(int status, const char *what) {
             if (status != 0) {
@@ -93,7 +318,7 @@ struct Params { int n[16]; float f[4]; };
         }
 
         void Build(const std::vector<std::string> &options) {
-            const std::string source = std::string(kPrelude) + KernelSource();
+            const std::string source = std::string(kPrelude) + KernelSource() + kTiledMatMul + kAttention32;
             void *program = nullptr;
             Check(api_.create_program(&program, source.c_str(), "ct_kernels", 0, nullptr, nullptr), "program creation");
             std::vector<const char *> arguments;
@@ -119,12 +344,19 @@ struct Params { int n[16]; float f[4]; };
 #define CT_FUNCTION(name) Check(api_.get_function(&functions_[static_cast<std::size_t>(Kernel::name)], module, #name), #name);
             CT_KERNEL_LIST(CT_FUNCTION)
 #undef CT_FUNCTION
+            Check(api_.get_function(&matmul_, module, "ct_matmul_tiled"), "ct_matmul_tiled");
+            Check(api_.get_function(&attention_, module, "ct_attention_32"), "ct_attention_32");
+            Check(api_.get_function(&attention_shared_, module, "ct_attention_32_shared"), "ct_attention_32_shared");
         }
 
         Api api_;
 
       private:
         void *functions_[static_cast<std::size_t>(Kernel::count)] = {};
+        void *matmul_ = nullptr;
+        void *attention_ = nullptr;
+        void *attention_shared_ = nullptr;
+        std::size_t staged_ = 0;
         std::multimap<std::size_t, void *> free_;
     };
 
@@ -159,6 +391,9 @@ struct Params { int n[16]; float f[4]; };
             Bind(runtime, "hipMalloc", malloc_);
             Bind(runtime, "hipFree", free_memory_);
             Bind(runtime, "hipMemcpy", copy_);
+            Bind(runtime, "hipMemcpyAsync", copy_async_);
+            Bind(runtime, "hipHostMalloc", host_malloc_);
+            Bind(runtime, "hipDeviceSynchronize", synchronize_);
             Bind(runtime, "hipModuleLoadData", api_.load_module);
             Bind(runtime, "hipModuleGetFunction", api_.get_function);
             Bind(runtime, "hipModuleLaunchKernel", api_.launch);
@@ -178,20 +413,28 @@ struct Params { int n[16]; float f[4]; };
                 throw std::runtime_error("could not detect the GPU architecture");
             }
             const std::size_t end = properties.find_first_of(std::string(":\0", 2), at);
+            void *pinned = nullptr;
+            Check(host_malloc_(&pinned, kStaging, 0), "staging allocation");
+            staging_ = static_cast<std::byte *>(pinned);
             Build({"--offload-arch=" + properties.substr(at, end - at), "-O3"});
         }
 
-        void Upload(void *to, const void *from, std::size_t bytes) override { Check(copy_(to, from, bytes, 1), "upload"); }
         void Download(void *to, const void *from, std::size_t bytes) override { Check(copy_(to, from, bytes, 2), "download"); }
 
       private:
         int Malloc(void **memory, std::size_t bytes) override { return malloc_(memory, bytes); }
         void Release(void *memory) override { free_memory_(memory); }
+        int CopyNow(void *to, const void *from, std::size_t bytes) override { return copy_(to, from, bytes, 1); }
+        int CopyQueued(void *to, const void *from, std::size_t bytes) override { return copy_async_(to, from, bytes, 1, nullptr); }
+        int Synchronize() override { return synchronize_(); }
 
         int (*properties_)(void *, int) = nullptr;
         int (*malloc_)(void **, std::size_t) = nullptr;
         int (*free_memory_)(void *) = nullptr;
         int (*copy_)(void *, const void *, std::size_t, int) = nullptr;
+        int (*copy_async_)(void *, const void *, std::size_t, int, void *) = nullptr;
+        int (*host_malloc_)(void **, std::size_t, unsigned) = nullptr;
+        int (*synchronize_)() = nullptr;
     };
 
     class Cuda final : public CudaLike {
@@ -231,6 +474,9 @@ struct Params { int n[16]; float f[4]; };
             Bind(driver, "cuMemAlloc_v2", malloc_);
             Bind(driver, "cuMemFree_v2", free_memory_);
             Bind(driver, "cuMemcpyHtoD_v2", upload_);
+            Bind(driver, "cuMemcpyHtoDAsync_v2", upload_async_);
+            Bind(driver, "cuMemHostAlloc", host_malloc_);
+            Bind(driver, "cuCtxSynchronize", synchronize_);
             Bind(driver, "cuMemcpyDtoH_v2", download_);
             Bind(driver, "cuModuleLoadData", api_.load_module);
             Bind(driver, "cuModuleGetFunction", api_.get_function);
@@ -247,12 +493,10 @@ struct Params { int n[16]; float f[4]; };
             Check(get_device(&device, 0), "CUDA device query");
             Check(retain(&context_, device), "CUDA context");
             Cuda::Bind();
+            void *pinned = nullptr;
+            Check(host_malloc_(&pinned, kStaging, 0), "staging allocation");
+            staging_ = static_cast<std::byte *>(pinned);
             Build({});
-        }
-
-        void Upload(void *to, const void *from, std::size_t bytes) override {
-            Bind();
-            Check(upload_(to, from, bytes), "upload");
         }
 
         void Download(void *to, const void *from, std::size_t bytes) override {
@@ -267,12 +511,18 @@ struct Params { int n[16]; float f[4]; };
             return malloc_(memory, bytes);
         }
         void Release(void *memory) override { free_memory_(memory); }
+        int CopyNow(void *to, const void *from, std::size_t bytes) override { return upload_(to, from, bytes); }
+        int CopyQueued(void *to, const void *from, std::size_t bytes) override { return upload_async_(to, from, bytes, nullptr); }
+        int Synchronize() override { return synchronize_(); }
 
         void *context_ = nullptr;
         int (*set_current_)(void *) = nullptr;
         int (*malloc_)(void **, std::size_t) = nullptr;
         int (*free_memory_)(void *) = nullptr;
         int (*upload_)(void *, const void *, std::size_t) = nullptr;
+        int (*upload_async_)(void *, const void *, std::size_t, void *) = nullptr;
+        int (*host_malloc_)(void **, std::size_t, unsigned) = nullptr;
+        int (*synchronize_)() = nullptr;
         int (*download_)(void *, const void *, std::size_t) = nullptr;
     };
 

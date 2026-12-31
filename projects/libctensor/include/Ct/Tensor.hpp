@@ -107,6 +107,8 @@ namespace Ct {
         static Tensor BlendSum(const std::vector<Tensor> &streams, const Tensor &offsets);
         /// Adds values[i] at (rows[i], cols[i]) of a matrix; repeats accumulate.
         Tensor AddAt(const Tensor &rows, const Tensor &cols, const Tensor &values) const;
+        /// {rows, 2 * count}: each row's `count` largest values, largest first, then their columns.
+        Tensor TopK(std::int64_t count) const;
 
       private:
         friend struct detail::Operation;

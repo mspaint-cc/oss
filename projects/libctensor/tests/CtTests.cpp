@@ -72,6 +72,16 @@ static std::vector<std::pair<std::string, std::vector<float>>> Outputs(Device de
     record("batched_matmul", Random({3, 50, 24}, device, 20).MatMul(Random({3, 24, 40}, device, 21)));
     record("batched_transposed", Random({3, 24, 50}, device, 22).TransposedMatMul(Random({3, 24, 20}, device, 23)));
     record("transpose", a.Transpose(1, 2));
+    record("topk", m.TopK(5));
+    // Past one tile of the GPU matrix product, and the width-32 GPU attention with few keys and with many.
+    record("tiled_matmul", Random({2, 70, 33}, device, 26).MatMul(Random({2, 33, 130}, device, 27)));
+    record("tiled_transposed", Random({130, 33}, device, 28).MatMulTransposed(Random({70, 33}, device, 29)));
+    for (const std::int64_t keys : {9, 700}) {
+        const Tensor asked = Random({2, 75, 2, 32}, device, 30), keyed = Random({2, keys, 2, 32}, device, 31);
+        record("attention32_" + std::to_string(keys), asked.MaskedAttention(keyed, keyed, Random({2 * 2 * keys}, device, 32), 0.35f));
+    }
+    const Tensor narrow = Random({1, 300, 2, 32}, device, 33);
+    record("window32", narrow.WindowAttention(narrow, narrow, Random({2 * 300}, device, 34), 8, 0.35f));
     record("blend", Tensor::BlendSum({m, m * m}, Random({2, 24}, device, 17)));
     const Tensor at = Tensor::FromData({3}, {1.0f, 1.0f, 4.0f}, device);
     record("add_at", m.AddAt(at, at, Random({3}, device, 18)));
@@ -88,6 +98,9 @@ TEST_CASE("CPU operations compute what they say", "[ct]") {
     CHECK(two.MatMul(by).Data() == std::vector<float>{17, 53});
     const Tensor tall = Tensor::FromData({2, 2, 1}, {1, 2, 3, 4});
     CHECK(tall.TransposedMatMul(tall).Data() == std::vector<float>{5, 25});
+    CHECK(Tensor::FromData({2, 3}, {1, 3, 2, 5, 4, 5}).TopK(2).Data() == std::vector<float>{3, 2, 1, 2, 5, 5, 0, 2});
+    const Tensor twice = Tensor::FromData({2}, {1, 1});
+    CHECK(a.AddAt(twice, twice, Tensor::FromData({2}, {10, 20})).Data() == std::vector<float>{1, 2, 3, 34});
     CHECK(a.Transpose(0, 1).Data() == std::vector<float>{1, 3, 2, 4});
     CHECK(Tensor::FromData({1, 2, 3, 1}, {1, 2, 3, 4, 5, 6}).Transpose(1, 2).Data() == std::vector<float>{1, 4, 2, 5, 3, 6});
     CHECK((a - Tensor::FromData({2, 1}, {1, 3})).Data() == std::vector<float>{0, 1, 0, 1});
