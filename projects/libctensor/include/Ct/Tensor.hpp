@@ -97,6 +97,10 @@ namespace Ct {
 
         /// Query {b, t, h, d} over key/value {b, s, h, d}; `mask` holds b * h * s additive logits.
         Tensor MaskedAttention(const Tensor &key, const Tensor &value, const Tensor &mask, float scale) const;
+        /// One batch of queries whose consecutive `runs` {key batch, tokens} each attend that batch of key, value and mask.
+        Tensor RunAttention(
+            const Tensor &key, const Tensor &value, const Tensor &mask, const std::vector<std::pair<std::int64_t, std::int64_t>> &runs, float scale
+        ) const;
         /// Self attention where token t reads [t - radius, t + radius]; `mask` holds b * h * t additive logits.
         Tensor WindowAttention(const Tensor &key, const Tensor &value, const Tensor &mask, std::int64_t radius, float scale) const;
 

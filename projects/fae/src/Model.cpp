@@ -63,10 +63,10 @@ namespace Fae {
         return rows;
     }
 
-    // Each block's row summed over the blocks of the group it reads: `member` [1, groups, blocks], `reader` [1, blocks, groups].
+    // Each block's row summed over the blocks of the group it reads: `member` [windows, groups, blocks], `reader` its transpose.
     static Tensor OverGroup(const Tensor &member, const Tensor &reader, const Tensor &rows) {
-        const std::int64_t blocks = rows.Size(0), width = rows.Size(1);
-        return reader.MatMul(member.MatMul(rows.Reshape({1, blocks, width}))).Reshape({blocks, width});
+        const std::int64_t blocks = rows.Size(0), width = rows.Size(1), windows = member.Size(0);
+        return reader.MatMul(member.MatMul(rows.Reshape({windows, blocks / windows, width}))).Reshape({blocks, width});
     }
 
     // Tensors by name, moved to the device as they are taken.
@@ -155,13 +155,17 @@ namespace Fae {
         Tensor present;
     };
 
+    // The windows encoded together, each padded to `per` tokens; token and local numbers run across them.
     struct Batch {
-        std::int64_t tokens = 0, locals = 0, length = 0;
-        Tensor near, function_member, function_reader, in_function;
-        std::vector<std::int64_t> local_identity; // per local, its row of `identities`
-        Ct::RowIndex pieces, kinds, identities, roles, structure, flow, engram, token_locals, scope_rows, copy_map, first_uses, background_rows, use_offsets;
-        Tensor structure_weights, flow_weights, engram_weights, token_weights, scope_table, window_mask, key_keep, cross_mask;
-        Groups occurrences, features, copy_pieces, background;
+        std::int64_t windows = 1, per = 0, tokens = 0, locals = 0;
+        Tensor near, function_member, function_reader, in_function, grown;
+        std::vector<std::int64_t> local_identity, local_window; // per local, its row of `identities` and its window
+        Ct::RowIndex pieces, kinds, identities, roles, structure, flow, engram, token_locals, scope_rows, first_uses, background_rows, use_offsets;
+        Tensor structure_weights, flow_weights, engram_weights, token_weights, scope_table, window_mask, key_keep;
+        Groups occurrences, features, background;
+        std::vector<Groups> copy_pieces; // per window, as are the two below
+        std::vector<Ct::RowIndex> copy_map;
+        std::vector<Tensor> cross_mask;
         std::vector<const std::vector<Anchor> *> anchors;
     };
 
@@ -172,6 +176,7 @@ namespace Fae {
         std::vector<Tensor> before_keep;
         Ct::RowIndex self_identity;
         Tensor self_mask, anchor_rows, anchor_cols;
+        std::vector<std::pair<std::int64_t, std::int64_t>> segments; // runs of one window's rows: window, rows
     };
 
     // What a later loop pass reads of the one before it.
@@ -212,7 +217,7 @@ namespace Fae {
 
         void Build(Weights &weights);
         Groups Group(const std::vector<std::vector<std::int64_t>> &lists, const std::vector<std::int64_t> &fallback, std::int64_t rows) const;
-        Batch Prepare(const Sample &sample) const;
+        Batch Prepare(std::span<const Sample> samples) const;
 
         Tensor Gather(const Tensor &source, const Groups &groups, std::int64_t columns, const Tensor &query) const;
         Tensor GatherBy(const Tensor &source, const Groups &groups, std::int64_t columns, const Tensor &queries) const;
@@ -837,15 +842,20 @@ namespace Fae {
         return groups;
     }
 
-    // One document per batch, padded to a whole number of attention windows.
-    Batch Model::State::Prepare(const Sample &sample) const {
+    // The windows of one pass, each padded to the same whole number of attention windows.
+    Batch Model::State::Prepare(std::span<const Sample> samples) const {
         Batch batch;
-        const auto length = static_cast<std::int64_t>(sample.pieces.size());
-        const std::int64_t tokens = std::min(context, (std::max<std::int64_t>(length, 1) + block - 1) / block * block);
-        const auto size = static_cast<std::size_t>(tokens);
+        std::size_t longest = 1;
+        for (const Sample &sample : samples) {
+            longest = std::max(longest, sample.pieces.size());
+            batch.locals += static_cast<std::int64_t>(sample.variables.size());
+        }
+        const auto windows = static_cast<std::int64_t>(samples.size());
+        const std::int64_t per = std::min(context, (static_cast<std::int64_t>(longest) + block - 1) / block * block), tokens = per * windows;
+        const auto span = static_cast<std::size_t>(per), size = static_cast<std::size_t>(tokens);
+        batch.windows = windows;
+        batch.per = per;
         batch.tokens = tokens;
-        batch.length = length;
-        batch.locals = static_cast<std::int64_t>(sample.variables.size());
 
         const auto rows = [&](const std::vector<std::int64_t> &ids, std::int64_t many) {
             Ct::RowIndex index = Ct::RowIndex::Prepare(ids, many);
@@ -856,30 +866,36 @@ namespace Fae {
         std::vector<std::int64_t> piece(size, kPiecePad), kind(size, 0), identity(size, 0), role(size, 0), token_local(size, 0), use_offset(size, 0),
             angle(size, 0);
         std::vector<float> token_weight(size, 0.0f), key_keep(size, 0.0f);
-        std::vector<std::vector<std::int64_t>> occurrences(sample.variables.size()), features;
+        std::vector<std::vector<std::int64_t>> occurrences(static_cast<std::size_t>(batch.locals)), features;
         const std::int64_t identities_limit = config.Get("identities");
-        for (std::int64_t at = 0; at < length; ++at) {
-            const auto token = static_cast<std::size_t>(at);
-            piece[token] = sample.pieces[token];
-            kind[token] = sample.kinds[token];
-            key_keep[token] = 1.0f;
-            const std::int32_t local = sample.locals[token];
-            if (!piece_roles.empty()) {
-                role[token] = sample.kinds[token] == 3   ? 7
-                              : local >= 0               ? 8
-                              : sample.kinds[token] == 2 ? 6
-                              : sample.kinds[token] == 1 ? 5
-                                                         : piece_roles[static_cast<std::size_t>(piece[token])];
+        std::int64_t first_local = 0;
+        for (std::size_t window = 0; window < samples.size(); ++window) {
+            const Sample &sample = samples[window];
+            for (std::size_t at = 0; at < std::min(sample.pieces.size(), span); ++at) {
+                const std::size_t token = window * span + at;
+                piece[token] = sample.pieces[at];
+                kind[token] = sample.kinds[at];
+                key_keep[token] = 1.0f;
+                const std::int32_t local = sample.locals[at];
+                if (!piece_roles.empty()) {
+                    role[token] = sample.kinds[at] == 3   ? 7
+                                  : local >= 0            ? 8
+                                  : sample.kinds[at] == 2 ? 6
+                                  : sample.kinds[at] == 1 ? 5
+                                                          : piece_roles[static_cast<std::size_t>(piece[token])];
+                }
+                if (local >= 0) {
+                    // Locals past the table share the "no identity" row rather than alias another local.
+                    identity[token] = local < identities_limit ? 1 + local : 0;
+                    std::vector<std::int64_t> &uses = occurrences[static_cast<std::size_t>(first_local + local)];
+                    uses.push_back(static_cast<std::int64_t>(token));
+                    use_offset[token] = static_cast<std::int64_t>(token) - uses.front();
+                    token_local[token] = first_local + local;
+                    token_weight[token] = 1.0f;
+                }
             }
-            if (local >= 0) {
-                // Locals past the table share the "no identity" row rather than alias another local.
-                identity[token] = local < identities_limit ? 1 + local : 0;
-                std::vector<std::int64_t> &uses = occurrences[static_cast<std::size_t>(local)];
-                uses.push_back(at);
-                use_offset[token] = at - uses.front();
-                token_local[token] = local;
-                token_weight[token] = 1.0f;
-            }
+            first_local += static_cast<std::int64_t>(sample.variables.size());
+            batch.local_window.insert(batch.local_window.end(), sample.variables.size(), static_cast<std::int64_t>(window));
         }
         batch.pieces = rows(piece, vocabulary);
         batch.kinds = rows(kind, kinds.Size(0));
@@ -887,7 +903,7 @@ namespace Fae {
         if (!piece_roles.empty()) {
             batch.roles = rows(role, kScriptRoles);
         }
-        batch.local_identity.assign(sample.variables.size(), 0);
+        batch.local_identity.assign(static_cast<std::size_t>(batch.locals), 0);
         for (std::size_t at = 0; at < size; ++at) {
             if (token_weight[at] > 0.0f) {
                 batch.local_identity[static_cast<std::size_t>(token_local[at])] = identity[at];
@@ -897,7 +913,8 @@ namespace Fae {
         std::vector<float> near(size, config.Get("window_locals") > 0 ? 0.0f : 1.0f);
         for (std::int64_t key = 0; config.Get("window_locals") > 0 && key < tokens; ++key) {
             if (token_weight[static_cast<std::size_t>(key)] > 0.0f) {
-                for (std::int64_t at = std::max<std::int64_t>(0, key - block); at < std::min(tokens, key + block + 1); ++at) {
+                const std::int64_t first = key / per * per;
+                for (std::int64_t at = std::max(first, key - block); at < std::min(first + per, key + block + 1); ++at) {
                     near[static_cast<std::size_t>(at)] = 1.0f;
                 }
             }
@@ -906,44 +923,53 @@ namespace Fae {
             batch.near = Tensor::FromData({tokens, 1}, std::vector<float>(near), device);
         }
         // function_read: each block reads the function opened latest among its tokens, as a whole.
-        if (config.Get("function_read") > 0) {
-            std::map<std::int32_t, std::pair<std::int64_t, std::int64_t>> spans; // function -> first, last token
-            for (std::int64_t at = 0; at < static_cast<std::int64_t>(sample.functions.size()) && at < tokens; ++at) {
-                if (const std::int32_t function = sample.functions[static_cast<std::size_t>(at)]; function > 0) {
-                    spans.try_emplace(function, at, at).first->second.second = at;
-                }
-            }
-            if (!spans.empty() && tokens % block == 0) {
-                const std::int64_t chunks = tokens / block, many = static_cast<std::int64_t>(spans.size());
-                std::vector<float> member(static_cast<std::size_t>(many * chunks), 0.0f), reader(static_cast<std::size_t>(chunks * many), 0.0f), inside(size, 0.0f);
-                std::map<std::int32_t, std::int64_t> order;
-                for (const auto &[function, span] : spans) {
-                    const auto index = static_cast<std::int64_t>(order.size());
-                    order[function] = index;
-                    for (std::int64_t chunk = span.first / block; chunk <= span.second / block; ++chunk) {
-                        member[static_cast<std::size_t>(index * chunks + chunk)] = 1.0f;
+        if (config.Get("function_read") > 0 && per % block == 0) {
+            std::vector<std::map<std::int32_t, std::pair<std::int64_t, std::int64_t>>> spans(samples.size()); // function -> first, last token
+            std::size_t most = 0;
+            for (std::size_t window = 0; window < samples.size(); ++window) {
+                const std::vector<std::int32_t> &functions = samples[window].functions;
+                for (std::int64_t at = 0; at < static_cast<std::int64_t>(functions.size()) && at < per; ++at) {
+                    if (const std::int32_t function = functions[static_cast<std::size_t>(at)]; function > 0) {
+                        spans[window].try_emplace(function, at, at).first->second.second = at;
                     }
                 }
-                for (std::int64_t chunk = 0; chunk < chunks; ++chunk) {
-                    std::int32_t read = 0;
-                    std::int64_t opened = -1;
-                    for (std::int64_t at = chunk * block; at < (chunk + 1) * block; ++at) {
-                        const std::int32_t function = static_cast<std::size_t>(at) < sample.functions.size() ? sample.functions[static_cast<std::size_t>(at)] : 0;
-                        if (function > 0 && spans.at(function).first > opened) {
-                            opened = spans.at(function).first;
-                            read = function;
+                most = std::max(most, spans[window].size());
+            }
+            if (most > 0) {
+                const std::int64_t chunks = per / block, many = static_cast<std::int64_t>(most);
+                std::vector<float> member(static_cast<std::size_t>(windows * many * chunks), 0.0f), reader(member.size(), 0.0f), inside(size, 0.0f);
+                for (std::size_t window = 0; window < samples.size(); ++window) {
+                    const std::vector<std::int32_t> &functions = samples[window].functions;
+                    const std::size_t base = window * static_cast<std::size_t>(many * chunks);
+                    std::map<std::int32_t, std::int64_t> order;
+                    for (const auto &[function, range] : spans[window]) {
+                        const auto index = static_cast<std::int64_t>(order.size());
+                        order[function] = index;
+                        for (std::int64_t chunk = range.first / block; chunk <= range.second / block; ++chunk) {
+                            member[base + static_cast<std::size_t>(index * chunks + chunk)] = 1.0f;
                         }
                     }
-                    if (read <= 0) {
-                        continue;
-                    }
-                    reader[static_cast<std::size_t>(chunk * many + order.at(read))] = 1.0f;
-                    for (std::int64_t at = chunk * block; at < (chunk + 1) * block && static_cast<std::size_t>(at) < sample.functions.size(); ++at) {
-                        inside[static_cast<std::size_t>(at)] = sample.functions[static_cast<std::size_t>(at)] == read ? 1.0f : 0.0f;
+                    for (std::int64_t chunk = 0; chunk < chunks; ++chunk) {
+                        std::int32_t read = 0;
+                        std::int64_t opened = -1;
+                        for (std::int64_t at = chunk * block; at < (chunk + 1) * block; ++at) {
+                            const std::int32_t function = static_cast<std::size_t>(at) < functions.size() ? functions[static_cast<std::size_t>(at)] : 0;
+                            if (function > 0 && spans[window].at(function).first > opened) {
+                                opened = spans[window].at(function).first;
+                                read = function;
+                            }
+                        }
+                        if (read <= 0) {
+                            continue;
+                        }
+                        reader[base + static_cast<std::size_t>(chunk * many + order.at(read))] = 1.0f;
+                        for (std::int64_t at = chunk * block; at < (chunk + 1) * block && static_cast<std::size_t>(at) < functions.size(); ++at) {
+                            inside[window * span + static_cast<std::size_t>(at)] = functions[static_cast<std::size_t>(at)] == read ? 1.0f : 0.0f;
+                        }
                     }
                 }
-                batch.function_member = Tensor::FromData({1, many, chunks}, std::move(member), device);
-                batch.function_reader = Tensor::FromData({1, chunks, many}, std::move(reader), device);
+                batch.function_member = Tensor::FromData({windows, many, chunks}, std::move(member), device);
+                batch.function_reader = Tensor::FromData({windows, chunks, many}, std::move(reader), device);
                 batch.in_function = Tensor::FromData({tokens, 1}, std::move(inside), device);
             }
         }
@@ -960,7 +986,8 @@ namespace Fae {
             std::vector<std::int64_t> ids(size * static_cast<std::size_t>(entries), 0);
             std::vector<float> weights(ids.size(), 0.0f);
             for (std::size_t token = 0; token < size; ++token) {
-                const std::size_t source = token * kStructureFields, first = token * static_cast<std::size_t>(entries);
+                const Sample &sample = samples[token / span];
+                const std::size_t source = token % span * kStructureFields, first = token * static_cast<std::size_t>(entries);
                 for (std::int64_t field = 0; field < fields; ++field) {
                     const std::size_t at = source + static_cast<std::size_t>(field), to = first + static_cast<std::size_t>(field);
                     ids[to] = field * buckets;
@@ -997,9 +1024,12 @@ namespace Fae {
         if (flow_table.Defined()) {
             std::vector<std::int64_t> ids(size * kFlowFields, 0);
             std::vector<float> weights(ids.size(), 0.0f);
-            for (std::size_t at = 0; at < sample.flow.size() && at < ids.size(); ++at) {
-                ids[at] = static_cast<std::int64_t>(at % kFlowFields) * kFlowBuckets + sample.flow[at];
-                weights[at] = 1.0f / std::sqrt(static_cast<float>(kFlowFields));
+            for (std::size_t window = 0; window < samples.size(); ++window) {
+                const std::vector<std::uint8_t> &flow = samples[window].flow;
+                for (std::size_t at = 0; at < flow.size() && at < span * kFlowFields; ++at) {
+                    ids[window * span * kFlowFields + at] = static_cast<std::int64_t>(at % kFlowFields) * kFlowBuckets + flow[at];
+                    weights[window * span * kFlowFields + at] = 1.0f / std::sqrt(static_cast<float>(kFlowFields));
+                }
             }
             batch.flow = rows(ids, kFlowFields * kFlowBuckets);
             batch.flow_weights = Tensor::FromData({tokens, kFlowFields, 1}, std::move(weights), device);
@@ -1008,11 +1038,16 @@ namespace Fae {
             // Row 0 is the identity rotation, for padding and for windows without scope ids.
             std::vector<float> table(static_cast<std::size_t>(head), 0.0f);
             std::fill(table.begin(), table.begin() + head / 2, 1.0f);
-            if (sample.scope_angles && !sample.scope_angles->empty()) {
+            for (std::size_t window = 0; window < samples.size(); ++window) {
+                const Sample &sample = samples[window];
+                if (!sample.scope_angles || sample.scope_angles->empty()) {
+                    continue;
+                }
                 const auto functions = static_cast<std::int64_t>(sample.scope_angles->size()) / head;
+                const auto offset = static_cast<std::int64_t>(table.size()) / head;
                 table.insert(table.end(), sample.scope_angles->begin(), sample.scope_angles->end());
-                for (std::size_t at = 0; at < sample.scopes.size(); ++at) {
-                    angle[at] = sample.scopes[at] < functions ? 1 + sample.scopes[at] : 0;
+                for (std::size_t at = 0; at < sample.scopes.size() && at < span; ++at) {
+                    angle[window * span + at] = sample.scopes[at] < functions ? offset + sample.scopes[at] : 0;
                 }
             }
             const auto many = static_cast<std::int64_t>(table.size()) / head;
@@ -1022,23 +1057,27 @@ namespace Fae {
         if (engram_table.Defined()) {
             const std::int64_t buckets = config.Get("engram_buckets");
             std::vector<std::int64_t> ids(size * kEngramReads, 0);
-            const bool keyed = sample.engram_keys && !sample.engram_keys->empty();
-            const auto symbols = keyed ? static_cast<std::int64_t>(sample.engram_keys->size()) : 0;
-            // Each token hashes the two and three symbols on either side of it; past either end reads as all ones.
-            for (std::int64_t at = 0; at < length; ++at) {
-                std::size_t read = static_cast<std::size_t>(at) * kEngramReads;
-                const std::int64_t own = keyed ? sample.engram_symbol[static_cast<std::size_t>(at)] : at;
-                for (const std::int64_t side : {-1, 1}) {
-                    std::uint64_t hash = side < 0 ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full;
-                    for (std::int64_t order = 1; order <= 3; ++order) {
-                        const std::int64_t other = (keyed ? own : at) + side * order;
-                        const std::uint64_t seen =
-                            keyed ? (other >= 0 && other < symbols ? (*sample.engram_keys)[static_cast<std::size_t>(other)] : ~0ull)
-                                  : (other >= 0 && other < length ? static_cast<std::uint64_t>(sample.pieces[static_cast<std::size_t>(other)]) : ~0ull);
-                        hash = (hash ^ seen) * 0x100000001b3ull;
-                        hash ^= hash >> 29;
-                        if (order >= 2) {
-                            ids[read++] = static_cast<std::int64_t>((hash * 0xbf58476d1ce4e5b9ull >> 17) % static_cast<std::uint64_t>(buckets));
+            for (std::size_t window = 0; window < samples.size(); ++window) {
+                const Sample &sample = samples[window];
+                const auto length = static_cast<std::int64_t>(std::min(sample.pieces.size(), span));
+                const bool keyed = sample.engram_keys && !sample.engram_keys->empty();
+                const auto symbols = keyed ? static_cast<std::int64_t>(sample.engram_keys->size()) : 0;
+                // Each token hashes the two and three symbols on either side of it; past either end reads as all ones.
+                for (std::int64_t at = 0; at < length; ++at) {
+                    std::size_t read = (window * span + static_cast<std::size_t>(at)) * kEngramReads;
+                    const std::int64_t own = keyed ? sample.engram_symbol[static_cast<std::size_t>(at)] : at;
+                    for (const std::int64_t side : {-1, 1}) {
+                        std::uint64_t hash = side < 0 ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full;
+                        for (std::int64_t order = 1; order <= 3; ++order) {
+                            const std::int64_t other = (keyed ? own : at) + side * order;
+                            const std::uint64_t seen =
+                                keyed ? (other >= 0 && other < symbols ? (*sample.engram_keys)[static_cast<std::size_t>(other)] : ~0ull)
+                                      : (other >= 0 && other < length ? static_cast<std::uint64_t>(sample.pieces[static_cast<std::size_t>(other)]) : ~0ull);
+                            hash = (hash ^ seen) * 0x100000001b3ull;
+                            hash ^= hash >> 29;
+                            if (order >= 2) {
+                                ids[read++] = static_cast<std::int64_t>((hash * 0xbf58476d1ce4e5b9ull >> 17) % static_cast<std::uint64_t>(buckets));
+                            }
                         }
                     }
                 }
@@ -1058,30 +1097,36 @@ namespace Fae {
             batch.first_uses = rows(first, tokens);
         }
         if (summary_background_gain.Defined() && !occurrences.empty()) {
-            std::vector<std::int64_t> document(static_cast<std::size_t>(length));
-            std::iota(document.begin(), document.end(), std::int64_t{0});
-            batch.background = Group({document}, {0}, tokens);
-            batch.background_rows = rows(std::vector<std::int64_t>(occurrences.size(), 0), 1);
+            std::vector<std::vector<std::int64_t>> documents;
+            std::vector<std::int64_t> starts;
+            for (std::size_t window = 0; window < samples.size(); ++window) {
+                std::vector<std::int64_t> &document = documents.emplace_back(std::min(samples[window].pieces.size(), span));
+                starts.push_back(static_cast<std::int64_t>(window * span));
+                std::iota(document.begin(), document.end(), starts.back());
+            }
+            batch.background = Group(documents, starts, tokens);
+            batch.background_rows = rows(batch.local_window, windows);
         }
         if (summary_rope_gain.Defined()) {
             batch.use_offsets = rows(use_offset, context);
         }
-        if (feature_table.Defined()) {
+        for (const Sample &sample : samples) {
             for (const Local &local : sample.variables) {
                 features.push_back(local.features);
+                batch.anchors.push_back(&local.anchors);
             }
+        }
+        if (feature_table.Defined()) {
             batch.features = Group(features, std::vector<std::int64_t>(features.size(), 0), feature_table.Size(0));
         }
-        for (const Local &local : sample.variables) {
-            batch.anchors.push_back(&local.anchors);
-        }
-        if (copy_key.Defined()) {
-            // Which tokens show each piece, so a name can be copied from where the script spells it.
+        // Which tokens show each piece, so a name can be copied from where the script spells it.
+        for (std::size_t window = 0; copy_key.Defined() && window < samples.size(); ++window) {
+            const Sample &sample = samples[window];
             std::map<std::int64_t, std::vector<std::int64_t>> shown;
-            for (std::int64_t at = 0; at < length; ++at) {
-                const std::int64_t value = sample.pieces[static_cast<std::size_t>(at)];
-                if (value >= kPieceSpecials && sample.kinds[static_cast<std::size_t>(at)] <= 2) {
-                    shown[value].push_back(at);
+            for (std::size_t at = 0; at < std::min(sample.pieces.size(), span); ++at) {
+                const std::int64_t value = sample.pieces[at];
+                if (value >= kPieceSpecials && sample.kinds[at] <= 2) {
+                    shown[value].push_back(static_cast<std::int64_t>(window * span + at));
                 }
             }
             std::vector<std::vector<std::int64_t>> lists;
@@ -1091,33 +1136,41 @@ namespace Fae {
                 first.push_back(uses.front());
                 lists.push_back(std::move(uses));
             }
-            if (!lists.empty()) {
-                batch.copy_pieces = Group(lists, first, tokens);
-            }
-            batch.copy_map = rows(map, static_cast<std::int64_t>(shown.size()) + 1);
+            batch.copy_pieces.push_back(lists.empty() ? Groups() : Group(lists, first, tokens));
+            batch.copy_map.push_back(rows(map, static_cast<std::int64_t>(shown.size()) + 1));
         }
 
-        std::vector<float> window;
-        for (std::int64_t at = 0; at < heads; ++at) {
-            for (std::size_t key = 0; key < size; ++key) {
-                window.push_back(key_keep[key] > 0.0f && near[key] > 0.0f ? 0.0f : kMasked);
+        std::vector<float> mask;
+        for (std::size_t window = 0; window < samples.size(); ++window) {
+            for (std::int64_t at = 0; at < heads; ++at) {
+                for (std::size_t key = window * span; key < (window + 1) * span; ++key) {
+                    mask.push_back(key_keep[key] > 0.0f && near[key] > 0.0f ? 0.0f : kMasked);
+                }
             }
         }
-        batch.window_mask = Tensor::FromData({heads, tokens}, std::move(window), device);
-        if (decoder_query.Defined()) {
-            const std::int64_t keys = tokens + (null_key.Defined() ? 1 : 0);
+        batch.window_mask = Tensor::FromData({windows * heads, per}, std::move(mask), device);
+        for (std::size_t window = 0; decoder_query.Defined() && window < samples.size(); ++window) {
+            const std::int64_t keys = per + (null_key.Defined() ? 1 : 0);
             std::vector<float> cross;
             for (std::int64_t at = 0; at < heads; ++at) {
-                for (const float keep : key_keep) {
-                    cross.push_back(keep > 0.0f ? 0.0f : kMasked);
+                for (std::size_t key = window * span; key < (window + 1) * span; ++key) {
+                    cross.push_back(key_keep[key] > 0.0f ? 0.0f : kMasked);
                 }
                 if (null_key.Defined()) {
                     cross.push_back(0.0f);
                 }
             }
-            batch.cross_mask = Tensor::FromData({heads, 1, keys}, std::move(cross), device);
+            batch.cross_mask.push_back(Tensor::FromData({heads, 1, keys}, std::move(cross), device));
         }
-        batch.key_keep = Tensor::FromData({1, tokens, 1}, std::move(key_keep), device);
+        if (std::ranges::any_of(layers, [](const Layer &layer) { return layer.temperature.Defined(); })) {
+            // Sharper on longer scripts, measured against the model's context.
+            std::vector<float> grown;
+            for (const Sample &sample : samples) {
+                grown.push_back(std::log(static_cast<float>(sample.pieces.size()) + 1.0f) / std::log(static_cast<float>(context) + 1.0f));
+            }
+            batch.grown = Tensor::FromData({windows, 1, 1}, std::move(grown), device);
+        }
+        batch.key_keep = Tensor::FromData({windows, per, 1}, std::move(key_keep), device);
         return batch;
     }
 
@@ -1174,7 +1227,7 @@ namespace Fae {
             Tensor::Concat({cosine * inverse, sine * inverse}, 2)
                 .Reshape({functions, width})
                 .GatherRows(batch.scope_rows)
-                .Reshape({1, batch.tokens, heads, head})
+                .Reshape({batch.windows, batch.per, heads, head})
         );
     }
 
@@ -1185,10 +1238,10 @@ namespace Fae {
 
     // Local layers attend within a sliding window; global layers read the whole script through linear attention.
     Tensor Model::State::Attention(const Layer &layer, const Batch &batch, const Tensor &normed) const {
-        const std::int64_t tokens = batch.tokens;
+        const std::int64_t tokens = batch.tokens, windows = batch.windows, per = batch.per;
         const std::vector<Tensor> projected = normed.LinearShared({layer.query, layer.key, layer.value});
         if (!layer.global) {
-            const auto split = [&](const Tensor &rows) { return rows.Reshape({1, tokens, heads, head}); };
+            const auto split = [&](const Tensor &rows) { return rows.Reshape({windows, per, heads, head}); };
             Tensor query = split(projected[0]), key = split(projected[1]);
             if (layer.scope_mix.Defined()) {
                 const Tensor turn = ScopeTurn(layer, batch);
@@ -1202,18 +1255,16 @@ namespace Fae {
                                     .Reshape({tokens, width});
             return batch.near.Defined() ? read * batch.near : read;
         }
-        const auto whole = [&](const Tensor &rows) { return rows.Reshape({1, tokens, width}); };
+        const auto whole = [&](const Tensor &rows) { return rows.Reshape({windows, per, width}); };
         const auto feature = [&](const Tensor &rows) {
             if (!layer.feature_map.Defined()) {
                 return whole(rows).Sigmoid();
             }
             Tensor logits = rows.Linear(layer.feature_map * head_blocks + eye, Tensor());
             if (layer.temperature.Defined()) {
-                // Sharper on longer scripts, measured against the model's context.
-                const float grown = std::log(static_cast<float>(batch.length) + 1.0f) / std::log(static_cast<float>(context) + 1.0f);
-                logits = logits * (layer.temperature * kGainScale).Exp().Reshape({1, width}) * grown;
+                logits = whole(logits * (layer.temperature * kGainScale).Exp().Reshape({1, width})) * batch.grown;
             }
-            return logits.Reshape({1, tokens, heads, head}).Softmax(3).Reshape({1, tokens, width});
+            return logits.Reshape({windows, per, heads, head}).Softmax(3).Reshape({windows, per, width});
         };
         const Tensor query = feature(projected[0]);
         const Tensor key = feature(projected[1]) * batch.key_keep;
@@ -1225,16 +1276,16 @@ namespace Fae {
             Tensor cosine, sine;
             if (!positional) {
                 const Tensor angles = batch.scope_table.GatherRows(batch.scope_rows);
-                cosine = angles.Narrow(1, 0, planes).Reshape({1, tokens, 1, planes});
-                sine = angles.Narrow(1, planes, planes).Reshape({1, tokens, 1, planes});
+                cosine = angles.Narrow(1, 0, planes).Reshape({windows, per, 1, planes});
+                sine = angles.Narrow(1, planes, planes).Reshape({windows, per, 1, planes});
             }
             const auto rotate = [&](const Tensor &rows) {
-                const Tensor split = rows.Reshape({1, tokens, heads, head});
+                const Tensor split = rows.Reshape({windows, per, heads, head});
                 if (positional) {
-                    return Rope(split).Reshape({1, tokens, width});
+                    return whole(Rope(split));
                 }
                 const Tensor first = split.Narrow(3, 0, planes), second = split.Narrow(3, planes, planes);
-                return Tensor::Concat({first * cosine - second * sine, second * cosine + first * sine}, 3).Reshape({1, tokens, width});
+                return whole(Tensor::Concat({first * cosine - second * sine, second * cosine + first * sine}, 3));
             };
             const Tensor mix = (positional ? layer.rope_mix : layer.scope_mix).Reshape({heads, planes});
             const Tensor per_dim = Tensor::Concat({mix, mix}, 1).Reshape({width});
@@ -1300,8 +1351,9 @@ namespace Fae {
         // A convolution reads the normed stream with padding zeroed.
         const auto padded = [&](const Tensor &gain, const std::string &name, const std::string &read) {
             const Tensor rows =
-                loop == nullptr ? NormShift(x, gain, Join(layer.name, name), &batch, batch.key_keep.Reshape({batch.tokens})).Reshape({1, batch.tokens, width})
-                                : site(gained(gain, name), read).Reshape({1, batch.tokens, width}) * batch.key_keep;
+                loop == nullptr
+                    ? NormShift(x, gain, Join(layer.name, name), &batch, batch.key_keep.Reshape({batch.tokens})).Reshape({batch.windows, batch.per, width})
+                    : site(gained(gain, name), read).Reshape({batch.windows, batch.per, width}) * batch.key_keep;
             return rows;
         };
 
@@ -1333,7 +1385,7 @@ namespace Fae {
 
     // Each token's input: the sum of what is known about it, then the mixing the checkpoint asks for.
     Tensor Model::State::Embed(const Batch &batch) const {
-        const std::int64_t tokens = batch.tokens;
+        const std::int64_t tokens = batch.tokens, windows = batch.windows, per = batch.per;
         Tensor x = pieces.GatherRows(batch.pieces) + kinds.GatherRows(batch.kinds) + identities.GatherRows(batch.identities);
         if (roles.Defined()) {
             x = x + roles.GatherRows(batch.roles);
@@ -1349,7 +1401,7 @@ namespace Fae {
             x = read.Linear(engram_up, Tensor(), x);
         }
         if (positions.Defined()) {
-            x = (x.Reshape({1, tokens, width}) + (tokens == context ? positions : positions.Narrow(0, 0, tokens)).Reshape({1, tokens, width}))
+            x = (x.Reshape({windows, per, width}) + (per == context ? positions : positions.Narrow(0, 0, per)).Reshape({1, per, width}))
                     .Reshape({tokens, width});
         }
         const auto unit = [&](const Tensor &rows) {
@@ -1360,13 +1412,13 @@ namespace Fae {
         }
         if (!neighbour_mix.empty()) {
             const Tensor start = unit(x);
-            const Tensor rows = start.Reshape({1, tokens, width}) * batch.key_keep;
+            const Tensor rows = start.Reshape({windows, per, width}) * batch.key_keep;
             x = start;
             for (std::size_t tap = 0; tap < neighbour_mix.size(); ++tap) {
                 x = x + rows.SequenceConv(neighbour_shift[tap]).Reshape({tokens, width}).Linear(neighbour_mix[tap], Tensor());
             }
             if (neighbour_center.Defined()) {
-                const Tensor written = (x - start).Reshape({1, tokens, width});
+                const Tensor written = (x - start).Reshape({windows, per, width});
                 const Tensor mean = written * 0.0f + (written * batch.key_keep).Sum(1, true) / (batch.key_keep.Sum(1, true) + 1e-6f);
                 x = x - mean.Reshape({tokens, width}) * neighbour_center.Reshape({1, width});
             }
@@ -1466,27 +1518,35 @@ namespace Fae {
         return states;
     }
 
-    // Cross-attention keys, values and mask over the script, then the per-piece copy keys when the model copies.
+    // Cross-attention keys, values and mask with one batch per window, then per window the per-piece copy keys.
     std::vector<Tensor> Model::State::DecoderMemory(const Tensor &stream, const Batch &batch) const {
         if (!decoder_query.Defined()) {
             return {};
         }
-        const auto project = [&](const Tensor &weight, const Tensor &null) {
-            Tensor rows = stream.Linear(weight, Tensor()).Reshape({1, batch.tokens, heads, head});
-            if (null.Defined()) {
-                const Tensor slot = Tensor::Zeros({1, 1, width}, device) + null.Reshape({1, 1, width});
-                rows = Tensor::Concat({rows, slot.Reshape({1, 1, heads, head})}, 1);
+        std::vector<Tensor> keys, values, copies;
+        for (std::int64_t window = 0; window < batch.windows; ++window) {
+            const auto project = [&](const Tensor &weight, const Tensor &null) {
+                Tensor rows = stream.Narrow(0, window * batch.per, batch.per).Linear(weight, Tensor()).Reshape({1, batch.per, heads, head});
+                if (null.Defined()) {
+                    const Tensor slot = Tensor::Zeros({1, 1, width}, device) + null.Reshape({1, 1, width});
+                    rows = Tensor::Concat({rows, slot.Reshape({1, 1, heads, head})}, 1);
+                }
+                return rows;
+            };
+            const auto at = static_cast<std::size_t>(window);
+            keys.push_back(project(decoder_key, null_key));
+            values.push_back(project(decoder_value, null_value));
+            if (copy_key.Defined()) {
+                const Tensor absent = Tensor::Zeros({1, width}, device);
+                const Tensor table = batch.copy_pieces[at].index.empty()
+                                         ? absent
+                                         : Tensor::Concat({Gather(stream, batch.copy_pieces[at], width, Tensor()).Linear(copy_key, copy_key_bias), absent}, 0);
+                copies.push_back(table.GatherRows(batch.copy_map[at])); // [vocabulary, width]
             }
-            return rows;
-        };
-        std::vector<Tensor> memory{project(decoder_key, null_key), project(decoder_value, null_value), batch.cross_mask};
-        if (copy_key.Defined()) {
-            const Tensor absent = Tensor::Zeros({1, width}, device);
-            const Tensor table = batch.copy_pieces.index.empty()
-                                     ? absent
-                                     : Tensor::Concat({Gather(stream, batch.copy_pieces, width, Tensor()).Linear(copy_key, copy_key_bias), absent}, 0);
-            memory.push_back(table.GatherRows(batch.copy_map)); // [vocabulary, width]
         }
+        const auto joined = [](const std::vector<Tensor> &parts) { return parts.size() == 1 ? parts.front() : Tensor::Concat(parts, 0); };
+        std::vector<Tensor> memory{joined(keys), joined(values), joined(batch.cross_mask)};
+        memory.insert(memory.end(), copies.begin(), copies.end());
         return memory;
     }
 
@@ -1495,6 +1555,13 @@ namespace Fae {
         const std::int64_t max_parts = config.Get("max_parts");
         Steps steps;
         steps.count = static_cast<std::int64_t>(local.size());
+        for (const std::int64_t owner : local) {
+            const std::int64_t window = batch.local_window[static_cast<std::size_t>(owner)];
+            if (steps.segments.empty() || steps.segments.back().first != window) {
+                steps.segments.emplace_back(window, 0);
+            }
+            ++steps.segments.back().second;
+        }
         // A prefix trie per local, so beam siblings share the rows of what they have in common.
         std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> nodes;
         std::vector<std::int64_t> row_local, row_previous, row_position, parent;
@@ -1633,10 +1700,10 @@ namespace Fae {
                 input = input + entry * decoder_loop_gate[static_cast<std::size_t>(pass - 1)].Reshape({1, width});
             }
             if (!memory.empty()) {
-                input = NormShift(input, decoder_attention_gain, "decoder_attention_gain", nullptr)
-                            .Linear(decoder_query, Tensor())
-                            .Reshape({1, steps.count, heads, head})
-                            .MaskedAttention(memory[0], memory[1], memory[2], scale)
+                const Tensor asked = NormShift(input, decoder_attention_gain, "decoder_attention_gain", nullptr)
+                                         .Linear(decoder_query, Tensor())
+                                         .Reshape({1, steps.count, heads, head});
+                input = asked.RunAttention(memory[0], memory[1], memory[2], steps.segments, scale)
                             .Reshape({steps.count, width})
                             .Linear(decoder_output, Tensor(), input);
             }
@@ -1648,7 +1715,14 @@ namespace Fae {
         Tensor logits = (decoder_output_map.Defined() ? normed.MatMul(decoder_output_map) : normed)
                             .MatMulTransposed(output_pieces.Defined() ? output_pieces : pieces);
         if (memory.size() > 3) {
-            logits = logits + normed.Linear(copy_query, Tensor()).MatMulTransposed(memory[3]);
+            const Tensor asked = normed.Linear(copy_query, Tensor());
+            std::vector<Tensor> copied;
+            std::int64_t first = 0;
+            for (const auto &[window, count] : steps.segments) {
+                copied.push_back(asked.Narrow(0, first, count).MatMulTransposed(memory[3 + static_cast<std::size_t>(window)]));
+                first += count;
+            }
+            logits = logits + Tensor::Concat(copied, 0);
         }
         if (steps.anchors > 0) {
             const Tensor values = anchor_bias.GatherRows(steps.anchor_kind).Reshape({steps.anchors}) +
@@ -1658,7 +1732,9 @@ namespace Fae {
         return logit_bias.Defined() ? logits + logit_bias : logits;
     }
 
-    std::vector<std::vector<Guess>> Model::Generate(const Sample &sample, std::int64_t beam) const {
+    std::size_t Model::WindowsPerPass() const { return state_->device == Ct::Device::Cpu ? 1 : 16; }
+
+    std::vector<std::vector<Guess>> Model::Generate(std::span<const Sample> samples, std::int64_t beam) const {
         struct Hypothesis {
             std::int64_t local = 0;
             std::vector<std::int64_t> rows;
@@ -1666,22 +1742,27 @@ namespace Fae {
         };
         beam = std::max<std::int64_t>(beam, 1);
         const State &state = *state_;
-        const Batch batch = state.Prepare(sample);
+        const Batch batch = state.Prepare(samples);
         const Tensor stream = state.Encode(batch);
         const Tensor states = state.Summarize(stream, batch);
         const std::vector<Tensor> memory = state.DecoderMemory(stream, batch);
-        std::vector<std::vector<Guess>> finished(sample.variables.size());
+        const auto locals = static_cast<std::size_t>(batch.locals);
+        std::vector<std::vector<Guess>> finished(locals);
         std::vector<Hypothesis> live;
-        for (std::size_t local = 0; local < sample.variables.size(); ++local) {
-            if (sample.variables[local].target) {
-                live.push_back({static_cast<std::int64_t>(local), {}, 0.0});
+        std::int64_t next_local = 0;
+        for (const Sample &sample : samples) {
+            for (const Local &local : sample.variables) {
+                if (local.target) {
+                    live.push_back({next_local, {}, 0.0});
+                }
+                ++next_local;
             }
         }
         const std::int64_t columns = state.vocabulary;
         constexpr std::size_t kChunk = 4096;
         const auto keep = static_cast<std::size_t>(std::min(beam + 1, columns));
         for (std::int64_t position = 0; position <= kRunawaySteps && !live.empty(); ++position) {
-            std::vector<std::vector<Hypothesis>> expanded(sample.variables.size());
+            std::vector<std::vector<Hypothesis>> expanded(locals);
             for (std::size_t first = 0; first < live.size(); first += kChunk) {
                 const std::size_t last = std::min(live.size(), first + kChunk);
                 std::vector<std::int64_t> local;

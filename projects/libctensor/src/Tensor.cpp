@@ -567,28 +567,83 @@ namespace Ct {
         return Turn(*this, Concat({cos.Narrow(1, 0, Size(1)), sin.Narrow(1, 0, Size(1))}, 3), Size(2), Size(1));
     }
 
-    static Tensor Attend(const Tensor &query, const Tensor &key, const Tensor &value, const Tensor &mask, std::int64_t radius, float scale) {
+    // `runs` is empty when query batch b attends key batch b.
+    static Tensor Attend(
+        const Tensor &query, const Tensor &key, const Tensor &value, const Tensor &mask, std::int64_t radius, float scale,
+        const std::vector<std::pair<std::int64_t, std::int64_t>> &runs = {}
+    ) {
         Require(
-            query.Dim() == 4 && key.Dim() == 4 && key.ShapeVec() == value.ShapeVec() && key.Size(0) == query.Size(0) && key.Size(2) == query.Size(2) &&
-                key.Size(3) == query.Size(3),
+            query.Dim() == 4 && key.Dim() == 4 && key.ShapeVec() == value.ShapeVec() && key.Size(0) == (runs.empty() ? query.Size(0) : key.Size(0)) &&
+                key.Size(2) == query.Size(2) && key.Size(3) == query.Size(3),
             "Ct: attention query, key and value do not agree"
         );
         const std::int64_t batch = query.Size(0), tokens = query.Size(1), heads = query.Size(2), width = query.Size(3), keys = key.Size(1);
-        Require(width <= 128 && mask.Numel() == batch * heads * keys, "Ct: attention head or mask size");
+        Require(width <= 128 && mask.Numel() == key.Size(0) * heads * keys, "Ct: attention head or mask size");
         Params params;
         std::int32_t at = 0;
         for (const std::int64_t value_at : {tokens, heads, width, keys, radius}) {
             params.n[at++] = static_cast<std::int32_t>(value_at);
         }
         params.f[0] = scale;
-        Tensor out = Operation::Make(query.ShapeVec(), query.GetDevice());
+        // HIP and CUDA split many keys between threads: one block per row of {key batch, first query token, tokens <= 64}.
+        Tensor blocks;
+        const Device device = query.GetDevice();
+        if ((device == Device::Hip || device == Device::Cuda) && radius < 0 && width == 32 && keys >= 256) {
+            std::vector<float> table;
+            std::int64_t first = 0;
+            const auto cut = [&](std::int64_t from, std::int64_t count) {
+                for (std::int64_t left = count; left > 0; left -= 64) {
+                    const std::int64_t size = std::min<std::int64_t>(64, left);
+                    table.insert(table.end(), {static_cast<float>(from), static_cast<float>(first), static_cast<float>(size)});
+                    first += size;
+                }
+            };
+            for (std::int64_t at = 0; runs.empty() && at < batch; ++at) {
+                cut(at, tokens);
+            }
+            for (const auto &[from, count] : runs) {
+                cut(from, count);
+            }
+            const auto many = static_cast<std::int64_t>(table.size()) / 3;
+            params.n[5] = static_cast<std::int32_t>(many);
+            blocks = Tensor::FromData({many, 3}, std::move(table), device);
+        }
+        Tensor out = Operation::Make(query.ShapeVec(), device);
         const std::int64_t reach = radius < 0 ? keys : std::min(keys, 2 * radius + 1);
-        Operation::Run(Kernel::ct_attention, params, {&query, &key, &value, &mask}, out, batch * tokens * heads, 4 * reach * width);
+        Operation::Run(Kernel::ct_attention, params, {&query, &key, &value, &mask, &blocks}, out, batch * tokens * heads, 4 * reach * width);
         return out;
     }
 
     Tensor Tensor::MaskedAttention(const Tensor &key, const Tensor &value, const Tensor &mask, float scale) const {
         return Attend(*this, key, value, mask, -1, scale);
+    }
+
+    Tensor Tensor::RunAttention(
+        const Tensor &key, const Tensor &value, const Tensor &mask, const std::vector<std::pair<std::int64_t, std::int64_t>> &runs, float scale
+    ) const {
+        std::int64_t total = 0;
+        for (const auto &[from, count] : runs) {
+            Require(from >= 0 && from < key.Size(0) && count > 0, "Ct: attention run out of range");
+            total += count;
+        }
+        Require(Dim() == 4 && Size(0) == 1 && total == Size(1), "Ct: attention runs do not cover the queries");
+        if (key.Size(0) == 1) {
+            return Attend(*this, key, value, mask, -1, scale);
+        }
+        if (device_ == Device::Hip || device_ == Device::Cuda) {
+            if (Size(3) == 32 && key.Size(1) >= 256) {
+                return Attend(*this, key, value, mask, -1, scale, runs);
+            }
+        }
+        const Tensor masks = mask.Reshape({key.Size(0), mask.Numel() / key.Size(0)});
+        std::vector<Tensor> read;
+        std::int64_t first = 0;
+        for (const auto &[from, count] : runs) {
+            const Tensor own = Narrow(1, first, count);
+            read.push_back(Attend(own, key.Narrow(0, from, 1), value.Narrow(0, from, 1), masks.Narrow(0, from, 1), -1, scale));
+            first += count;
+        }
+        return Concat(read, 1);
     }
 
     Tensor Tensor::WindowAttention(const Tensor &key, const Tensor &value, const Tensor &mask, std::int64_t radius, float scale) const {

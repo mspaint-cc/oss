@@ -8,6 +8,7 @@
 #include <Ct/Tensor.hpp>
 
 #include <memory>
+#include <span>
 #include <string>
 
 namespace Fae {
@@ -30,8 +31,12 @@ namespace Fae {
         const Vocab &Vocabulary() const;
         std::int64_t Parameters() const;
 
-        /// Beam search: per local of `sample`, up to `beam` names, best first. Empty for a local that is not a target.
-        std::vector<std::vector<Guess>> Generate(const Sample &sample, std::int64_t beam) const;
+        /// How many windows Generate is best given at once on this model's device.
+        std::size_t WindowsPerPass() const;
+
+        /// Beam search over windows encoded together: per local of each in turn, up to `beam` names, best first. Empty
+        /// for a local that is not a target.
+        std::vector<std::vector<Guess>> Generate(std::span<const Sample> windows, std::int64_t beam) const;
 
       private:
         struct State;

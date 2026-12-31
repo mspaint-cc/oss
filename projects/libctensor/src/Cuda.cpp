@@ -87,13 +87,14 @@ extern "C" __global__ void ct_attention_32_shared(const Params p, CT_ARGS, int g
     __shared__ float weights[64][32];
     __shared__ float shrinks[64][32];
     __shared__ float totals[64];
-    const int tokens = p.n[0], heads = p.n[1], keys = p.n[3], per = (tokens + 63) / 64;
-    const int head = blockIdx.x % heads, slot = blockIdx.x / heads, batch = slot / per, first = slot % per * 64;
-    const int count = tokens - first < 64 ? tokens - first : 64, stride = heads * 32;
+    const int heads = p.n[1], keys = p.n[3];
+    const int head = blockIdx.x % heads, slot = blockIdx.x / heads;
+    // e: {key batch, first query token, tokens} per block of queries.
+    const int batch = (int)e[slot * 3], first = (int)e[slot * 3 + 1], count = (int)e[slot * 3 + 2], stride = heads * 32;
     const int entry = (batch * keys * heads + head) * 32, masked = (batch * heads + head) * keys;
     const int t = threadIdx.x;
     for (int at = t; at < 64 * 32; at += 256) {
-        queries[at / 32][at % 32] = at / 32 < count ? a[((batch * tokens + first + at / 32) * heads + head) * 32 + at % 32] : 0.0f;
+        queries[at / 32][at % 32] = at / 32 < count ? a[((first + at / 32) * heads + head) * 32 + at % 32] : 0.0f;
     }
     // Scoring: 4 queries by 2 keys a thread. Softmax: a query a thread. Summing: 8 queries of one column a thread.
     const int key0 = t % 16 * 2, query0 = t / 16 * 4, column = t % 32, owned = t / 32 * 8;
@@ -152,8 +153,40 @@ extern "C" __global__ void ct_attention_32_shared(const Params p, CT_ARGS, int g
     }
     for (int j = 0; j < 8; ++j) {
         if (owned + j < count) {
-            out[((batch * tokens + first + owned + j) * heads + head) * 32 + column] = sums[j] / totals[owned + j];
+            out[((first + owned + j) * heads + head) * 32 + column] = sums[j] / totals[owned + j];
         }
+    }
+}
+)CT";
+
+    // ct_rms_norm with one block of 64 threads a row of up to 1024: parallel loads, the portable kernel's add order.
+    static constexpr const char *kRmsNorm = R"CT(
+extern "C" __global__ void ct_rms_norm_wide(const Params p, CT_ARGS, int rows) {
+    __shared__ float row[1024];
+    __shared__ float shared_inverse;
+    const int columns = p.n[0], i = blockIdx.x, t = threadIdx.x, start = i * columns;
+    for (int k = t; k < columns; k += 64) {
+        row[k] = a[start + k];
+    }
+    __syncthreads();
+    if (t == 0) {
+        float total = 0.0f;
+        for (int k = 0; k < columns; ++k) {
+            total += row[k] * row[k];
+        }
+        shared_inverse = 1.0f / sqrt(total / (float)columns + p.f[1]);
+    }
+    __syncthreads();
+    const int table = p.n[2] != 0 ? (int)e[i] * columns : 0;
+    for (int k = t; k < columns; k += 64) {
+        float value = row[k] * shared_inverse * (b[k] + p.f[0]);
+        if (p.n[1] != 0) {
+            value += c[k];
+        }
+        if (p.n[2] != 0) {
+            value += d[table + k];
+        }
+        out[start + k] = value;
     }
 }
 )CT";
@@ -277,11 +310,13 @@ extern "C" __global__ void ct_matmul_tiled(const Params p, CT_ARGS, int tiles) {
                 function = matmul_;
                 group = 256;
                 groups = static_cast<unsigned>(rows / per * ((per + 63) / 64) * ((columns + 63) / 64));
+            } else if (kernel == Kernel::ct_rms_norm && params.n[0] <= 1024) {
+                function = rms_norm_;
+                groups = static_cast<unsigned>(items);
             } else if (kernel == Kernel::ct_attention && params.n[2] == 32) {
-                const bool shared = params.n[4] < 0 && params.n[3] >= 256;
+                const bool shared = params.n[5] > 0;
                 function = shared ? attention_shared_ : attention_;
-                const std::int32_t tokens = params.n[0];
-                groups = shared ? static_cast<unsigned>(items / tokens * ((tokens + 63) / 64)) : groups;
+                groups = shared ? static_cast<unsigned>(params.n[5] * params.n[1]) : groups;
                 group = shared ? 256 : kGroup;
             }
             Check(api_.launch(function, groups, 1, 1, group, 1, 1, 0, nullptr, arguments, nullptr), "kernel launch");
@@ -318,7 +353,7 @@ extern "C" __global__ void ct_matmul_tiled(const Params p, CT_ARGS, int tiles) {
         }
 
         void Build(const std::vector<std::string> &options) {
-            const std::string source = std::string(kPrelude) + KernelSource() + kTiledMatMul + kAttention32;
+            const std::string source = std::string(kPrelude) + KernelSource() + kTiledMatMul + kAttention32 + kRmsNorm;
             void *program = nullptr;
             Check(api_.create_program(&program, source.c_str(), "ct_kernels", 0, nullptr, nullptr), "program creation");
             std::vector<const char *> arguments;
@@ -345,6 +380,7 @@ extern "C" __global__ void ct_matmul_tiled(const Params p, CT_ARGS, int tiles) {
             CT_KERNEL_LIST(CT_FUNCTION)
 #undef CT_FUNCTION
             Check(api_.get_function(&matmul_, module, "ct_matmul_tiled"), "ct_matmul_tiled");
+            Check(api_.get_function(&rms_norm_, module, "ct_rms_norm_wide"), "ct_rms_norm_wide");
             Check(api_.get_function(&attention_, module, "ct_attention_32"), "ct_attention_32");
             Check(api_.get_function(&attention_shared_, module, "ct_attention_32_shared"), "ct_attention_32_shared");
         }
@@ -354,6 +390,7 @@ extern "C" __global__ void ct_matmul_tiled(const Params p, CT_ARGS, int tiles) {
       private:
         void *functions_[static_cast<std::size_t>(Kernel::count)] = {};
         void *matmul_ = nullptr;
+        void *rms_norm_ = nullptr;
         void *attention_ = nullptr;
         void *attention_shared_ = nullptr;
         std::size_t staged_ = 0;

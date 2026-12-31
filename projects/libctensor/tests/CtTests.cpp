@@ -81,6 +81,8 @@ static std::vector<std::pair<std::string, std::vector<float>>> Outputs(Device de
         record("attention32_" + std::to_string(keys), asked.MaskedAttention(keyed, keyed, Random({2 * 2 * keys}, device, 32), 0.35f));
     }
     const Tensor narrow = Random({1, 300, 2, 32}, device, 33);
+    const Tensor runs = Random({1, 140, 2, 32}, device, 35), seen = Random({2, 300, 2, 32}, device, 36);
+    record("run_attention", runs.RunAttention(seen, seen, Random({2 * 2 * 300}, device, 37), {{1, 70}, {0, 70}}, 0.35f));
     record("window32", narrow.WindowAttention(narrow, narrow, Random({2 * 300}, device, 34), 8, 0.35f));
     record("blend", Tensor::BlendSum({m, m * m}, Random({2, 24}, device, 17)));
     const Tensor at = Tensor::FromData({3}, {1.0f, 1.0f, 4.0f}, device);

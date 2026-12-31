@@ -149,12 +149,17 @@ namespace Fae {
         }
 
         std::vector<std::vector<Guess>> names(graph.variables.size());
-        // ponytail: windows run one after another; thread them if long scripts on CPU get slow.
-        for (const Sample &window : EncodeScript(graph, model.Vocabulary(), model.Settings())) {
-            auto generated = model.Generate(window, beam);
-            for (std::size_t local = 0; local < window.variables.size(); ++local) {
-                if (window.variables[local].target) {
-                    names[static_cast<std::size_t>(window.variables[local].origin)] = std::move(generated[local]);
+        const std::vector<Sample> windows = EncodeScript(graph, model.Vocabulary(), model.Settings());
+        for (std::size_t first = 0; first < windows.size(); first += model.WindowsPerPass()) {
+            const std::span pass = std::span(windows).subspan(first, std::min(model.WindowsPerPass(), windows.size() - first));
+            auto generated = model.Generate(pass, beam);
+            std::size_t at = 0;
+            for (const Sample &window : pass) {
+                for (const Local &local : window.variables) {
+                    if (local.target) {
+                        names[static_cast<std::size_t>(local.origin)] = std::move(generated[at]);
+                    }
+                    ++at;
                 }
             }
         }
