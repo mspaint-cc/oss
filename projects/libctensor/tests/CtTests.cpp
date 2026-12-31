@@ -69,6 +69,9 @@ static std::vector<std::pair<std::string, std::vector<float>>> Outputs(Device de
     record("sequence_conv", a.SequenceConv(Random({24, 5}, device, 14)));
     record("rotate", query.RotatePairs(key));
     record("rope", query.Rope(Random({1, 12, 1, 4}, device, 15), Random({1, 12, 1, 4}, device, 16)));
+    record("batched_matmul", Random({3, 50, 24}, device, 20).MatMul(Random({3, 24, 40}, device, 21)));
+    record("batched_transposed", Random({3, 24, 50}, device, 22).TransposedMatMul(Random({3, 24, 20}, device, 23)));
+    record("transpose", a.Transpose(1, 2));
     record("blend", Tensor::BlendSum({m, m * m}, Random({2, 24}, device, 17)));
     const Tensor at = Tensor::FromData({3}, {1.0f, 1.0f, 4.0f}, device);
     record("add_at", m.AddAt(at, at, Random({3}, device, 18)));
@@ -81,6 +84,12 @@ TEST_CASE("CPU operations compute what they say", "[ct]") {
     CHECK(a.MatMul(b).Data() == std::vector<float>{19, 22, 43, 50});
     CHECK(a.MatMulTransposed(b).Data() == std::vector<float>{17, 23, 39, 53});
     CHECK(a.Sum(0).Data() == std::vector<float>{4, 6});
+    const Tensor two = Tensor::FromData({2, 1, 2}, {1, 2, 3, 4}), by = Tensor::FromData({2, 2, 1}, {5, 6, 7, 8});
+    CHECK(two.MatMul(by).Data() == std::vector<float>{17, 53});
+    const Tensor tall = Tensor::FromData({2, 2, 1}, {1, 2, 3, 4});
+    CHECK(tall.TransposedMatMul(tall).Data() == std::vector<float>{5, 25});
+    CHECK(a.Transpose(0, 1).Data() == std::vector<float>{1, 3, 2, 4});
+    CHECK(Tensor::FromData({1, 2, 3, 1}, {1, 2, 3, 4, 5, 6}).Transpose(1, 2).Data() == std::vector<float>{1, 4, 2, 5, 3, 6});
     CHECK((a - Tensor::FromData({2, 1}, {1, 3})).Data() == std::vector<float>{0, 1, 0, 1});
     CHECK(a.Softmax(1).Data()[0] == Catch::Approx(1.0f / (1.0f + std::exp(1.0f))));
 }

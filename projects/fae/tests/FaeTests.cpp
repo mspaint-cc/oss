@@ -162,3 +162,15 @@ TEST_CASE("A parenthesis after a value that cannot be called starts a statement"
     CHECK(Occurrences("local a = 1 local a = f 'x' (a) return a") == Counts{2, 2});
     CHECK(Occurrences("local a = 1 local a = f {} (a) return a") == Counts{2, 2});
 }
+
+TEST_CASE("Relations record sibling arguments and the order of a local's uses", "[fae][graph]") {
+    const std::string source = "local a = get()\nwarn(\"missing\", a.Name)\na:Destroy()\n";
+    const auto has = [&](bool relations, std::string_view prefix) {
+        const Fae::DocumentGraph graph = Fae::ExtractGraph(Fae::LexLuau(source), 0.0, 0, nullptr, relations);
+        return std::ranges::any_of(graph.variables.at(0).features, [&](const std::string &feature) { return feature.starts_with(prefix); });
+    };
+    for (const std::string_view prefix : {"sib:", "then:"}) {
+        CHECK(has(true, prefix));
+        CHECK_FALSE(has(false, prefix));
+    }
+}

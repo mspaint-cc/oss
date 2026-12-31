@@ -89,8 +89,9 @@ struct DocumentGraph {
 
 /// `hide_functions`: share of debug-named function locals hidden and kept as targets (seeded by `seed`).
 /// `shown`: variable ids whose names in `tokens` are read as visible names, not as targets.
+/// `relations`: add the features of linked locals and local callees, read by evidence cards.
 DocumentGraph ExtractGraph(const std::vector<LexToken>& tokens, double hide_functions = 0.0, std::uint64_t seed = 0,
-                           const std::vector<std::int64_t>* shown = nullptr);
+                           const std::vector<std::int64_t>* shown = nullptr, bool relations = false);
 
 /// Copy candidates: contiguous runs of 1-3 evidence subtokens plus the
 /// singular of each, deduplicated, with the relations that produced them.

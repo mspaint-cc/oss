@@ -1,6 +1,9 @@
 #include "VariableGraph.hpp"
 
 #include <algorithm>
+#include <initializer_list>
+#include <cstdlib>
+#include <cmath>
 #include <array>
 #include <cctype>
 #include <map>
@@ -569,6 +572,16 @@ std::vector<std::string> ScopeKeys(const std::vector<Item>& items) {
     return keys;
 }
 
+std::string NumberBucket(std::string_view text) {
+    std::string digits(text);
+    std::erase(digits, '_');
+    const double value = digits.starts_with("0b") || digits.starts_with("0B")
+                             ? static_cast<double>(std::strtoull(digits.c_str() + 2, nullptr, 2))
+                             : std::strtod(digits.c_str(), nullptr);
+    return value == 0 ? "#zero" : value == 1 ? "#one" : value == 2 ? "#two" : value != std::floor(value) ? "#fraction"
+         : value <= 10 ? "#small" : value <= 100 ? "#hundred" : "#big";
+}
+
 struct Builder {
     const std::vector<Item>& items;
     std::vector<std::string> keys;
@@ -588,7 +601,11 @@ struct Builder {
     std::set<std::int64_t> numeric_loops;
     std::map<std::int64_t, std::string> decl_kinds;
     // First pass only registers variables and functions so later references resolve.
+    std::vector<std::pair<std::int64_t, std::int64_t>> callees;  // (argument local, local function)
     bool collecting = true;
+    std::map<std::int64_t, std::vector<std::string>> steps;  // per local, its uses in order
+    /// Also record what linked locals and local callees do; evidence cards are read from it.
+    bool relations = false;
 
     explicit Builder(const std::vector<Item>& source) : items(source), keys(ScopeKeys(source)) {}
 
@@ -653,6 +670,91 @@ struct Builder {
         graph.variables[static_cast<std::size_t>(right)].neighbours.push_back(left);
         Feature(left, "edge:" + relation);
         Feature(right, "edge:" + relation);
+    }
+
+    // The strings, shown names and number sizes written in [begin, end), at most 8, as `prefix` features.
+    void Words(std::int64_t id, std::size_t begin, std::size_t end, const std::string& prefix, std::size_t skip) {
+        std::int64_t found = 0;
+        for (std::size_t at = begin; at < std::min({end, items.size(), begin + 64}) && found < 8; ++at) {
+            const Item& item = items[at];
+            if (IsKeyword(item, "function")) {
+                break;
+            }
+            std::string word = at == skip                        ? std::string()
+                               : item.kind == ItemKind::String   ? JoinParts(StringParts(item.text))
+                               : item.kind == ItemKind::Number   ? NumberBucket(item.text)
+                               : item.kind == ItemKind::Name && Shown(at) ? JoinParts(NormalizeName(item.text))
+                                                                          : std::string();
+            if (!word.empty()) {
+                Feature(id, prefix + word);
+                ++found;
+            }
+        }
+    }
+
+    // `open` is a call's "(" or its lone string argument.
+    void ArgumentWords(std::int64_t id, std::size_t open, const std::string& prefix, std::size_t skip) {
+        if (items[open].kind == ItemKind::String) {
+            Words(id, open, open + 1, prefix, skip);
+            return;
+        }
+        if (!IsOp(items[open], "(")) {
+            return;
+        }
+        std::size_t close = open + 1;
+        for (std::int64_t depth = 0; close < items.size() && close < open + 64; ++close) {
+            if (IsOp(items[close], "(")) {
+                ++depth;
+            } else if (IsOp(items[close], ")") && depth-- == 0) {
+                break;
+            }
+        }
+        Words(id, open + 1, close, prefix, skip);
+    }
+
+    void Step(std::int64_t id, std::string kind) {
+        if (relations && !collecting && steps[id].size() < 16) {
+            steps[id].push_back(std::move(kind));
+        }
+    }
+
+    // One hop, from each local's own features: what linked locals and the local functions it is passed to do,
+    // and which use follows which.
+    void Propagate() {
+        std::vector<std::vector<std::string>> own;
+        for (const GraphVariable& variable : graph.variables) {
+            own.push_back(variable.features);
+        }
+        const auto take = [&](std::int64_t id, std::int64_t from, const std::string& prefix,
+                              std::initializer_list<std::string_view> kinds) {
+            std::int64_t taken = 0;
+            for (const std::string& feature : own[static_cast<std::size_t>(from)]) {
+                if (taken < 12 && std::ranges::any_of(kinds, [&](std::string_view kind) { return feature.starts_with(kind); })) {
+                    graph.variables[static_cast<std::size_t>(id)].features.push_back(prefix + feature);
+                    ++taken;
+                }
+            }
+        };
+        for (std::size_t id = 0; id < graph.variables.size(); ++id) {
+            const std::vector<std::int64_t>& linked = graph.variables[id].neighbours;
+            for (std::size_t at = 0; at < std::min<std::size_t>(linked.size(), 4); ++at) {
+                take(static_cast<std::int64_t>(id), linked[at], "link_",
+                     {"use_field:", "use_method:", "init_str:", "init_field:", "write:", "marg:", "fn="});
+            }
+        }
+        std::ranges::sort(callees);
+        callees.erase(std::unique(callees.begin(), callees.end()), callees.end());
+        for (const auto& [id, function] : callees) {
+            take(id, function, "callee_", {"fn_", "fn="});
+        }
+        for (const auto& [id, kinds] : steps) {
+            std::set<std::string> seen;
+            for (std::size_t at = 1; at < kinds.size() && seen.size() < 8; ++at) {
+                if (const std::string pair = "then:" + kinds[at - 1] + "|" + kinds[at]; seen.insert(pair).second) {
+                    graph.variables[static_cast<std::size_t>(id)].features.push_back(pair);
+                }
+            }
+        }
     }
 
     // Member names and globals; hidden locals never spell a feature or anchor.
@@ -959,6 +1061,9 @@ struct Builder {
                 break;
             case ItemKind::Number:
                 Feature(id, prefix + "num");
+                if (relations) {
+                    Feature(id, prefix + "num:" + NumberBucket(item.text));
+                }
                 break;
             case ItemKind::Op:
                 if (item.text == "{" || item.text == "#" || item.text == ".."
@@ -1476,20 +1581,42 @@ struct Builder {
                 && items[at + 2].kind == ItemKind::Name) {
                 Evidence(id, IsOp(next, ".") ? "use_field" : "use_method",
                          NormalizeName(items[at + 2].text));
+                Step(id, JoinParts(NormalizeName(items[at + 2].text)));
+                if (relations) {
+                    // The field written or method called may sit further down the chain: `x.Label.Text = "a"`.
+                    std::size_t last = at + 2;
+                    while (last + 2 < items.size() && (IsOp(items[last + 1], ".") || IsOp(items[last + 1], ":"))
+                           && items[last + 2].kind == ItemKind::Name) {
+                        last += 2;
+                    }
+                    const std::string tail = JoinParts(NormalizeName(items[last].text));
+                    if (last + 2 < items.size() && (IsOp(items[last + 1], "=") || Compound(items[last + 1]))) {
+                        Words(id, last + 2, ExpressionEnd(items, last + 2, false), "write:" + tail + "|", items.size());
+                    } else if (IsOp(items[last - 1], ":") && last + 1 < items.size()) {
+                        ArgumentWords(id, last + 1, "marg:" + tail + "|", items.size());
+                    }
+                }
                 if (IsOp(next, ":")) {
                     ++shape.methods[JoinParts(NormalizeName(items[at + 2].text))];
                 }
             } else if (IsOp(next, "(") || next.kind == ItemKind::String) {
                 Feature(id, "use:call");
+                Step(id, ".call");
                 CallArguments(items[at].text, at + 1);
             } else if (IsOp(next, "[")) {
                 Feature(id, "use:index");
+                Step(id, ".index");
             } else if (IsOp(next, "=")) {
                 Feature(id, "use:assign");
+                Step(id, ".assign");
                 const std::size_t end = ExpressionEnd(items, at + 2, false);
                 Expression(id, at + 2, end, "assign_");
             } else if (next.kind == ItemKind::Op) {
                 Feature(id, "next_op:" + next.text);
+                Step(id, ".op");
+                if (relations && at + 2 < items.size() && items[at + 2].kind == ItemKind::Number) {
+                    Feature(id, "opnum:" + next.text + "|" + NumberBucket(items[at + 2].text));
+                }
                 if ((next.text == "==" || next.text == "~=") && at + 2 < items.size()
                     && items[at + 2].kind == ItemKind::String) {
                     Evidence(id, "cmp_str", StringParts(items[at + 2].text));
@@ -1559,6 +1686,10 @@ struct Builder {
             return;
         }
         const Item& callee = items[cursor - 1];
+        const bool method_call = cursor >= 2 && (IsOp(items[cursor - 2], ".") || IsOp(items[cursor - 2], ":"));
+        if (const std::int64_t function = method_call ? -1 : Lookup(callee); function >= 0 && function != id && !collecting && relations) {
+            callees.emplace_back(id, function);
+        }
         if (callee.kind != ItemKind::Name) {
             return;
         }
@@ -1573,6 +1704,10 @@ struct Builder {
             return;
         }
         Evidence(id, "arg", NormalizeName(callee.text));
+        Step(id, JoinParts(NormalizeName(callee.text)));
+        if (relations) {
+            ArgumentWords(id, cursor, "sib:" + JoinParts(NormalizeName(callee.text)) + "|", at);
+        }
         Feature(id, "arg_pos:" + std::to_string(commas));
         Feature(id, "argp:" + JoinParts(NormalizeName(callee.text)) + "|" + std::to_string(commas));
     }
@@ -1739,9 +1874,10 @@ std::string JoinParts(const NameParts& parts) {
 }
 
 DocumentGraph ExtractGraph(const std::vector<LexToken>& tokens, double hide_functions, std::uint64_t seed,
-                           const std::vector<std::int64_t>* shown) {
+                           const std::vector<std::int64_t>* shown, bool relations) {
     const std::vector<Item> items = CodeItems(tokens);
     Builder builder(items);
+    builder.relations = relations;
     builder.Declarations();
     if (hide_functions > 0.0) {
         std::mt19937_64 random(seed);
@@ -1774,6 +1910,9 @@ DocumentGraph ExtractGraph(const std::vector<LexToken>& tokens, double hide_func
         variable.neighbours.erase(
             std::unique(variable.neighbours.begin(), variable.neighbours.end()),
             variable.neighbours.end());
+    }
+    if (relations) {
+        builder.Propagate();
     }
     return std::move(builder.graph);
 }

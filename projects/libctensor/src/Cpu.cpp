@@ -165,7 +165,8 @@ namespace Ct::detail {
         const Range range = kTable[static_cast<std::size_t>(kernel)];
         const std::int64_t work = static_cast<std::int64_t>(items) * cost;
         if (kernel == Kernel::ct_matmul) {
-            items = (params.n[0] + base::kMatRows - 1) / base::kMatRows * ((params.n[1] + 15) / 16);
+            const int per = params.n[7] > 0 ? params.n[7] : params.n[0];
+            items = params.n[0] / std::max(1, per) * ((per + base::kMatRows - 1) / base::kMatRows) * ((params.n[1] + 15) / 16);
         } else if (kernel == Kernel::ct_attention) {
             const int block = AttentionBlock(params.n[4]);
             items = items / params.n[0] * ((params.n[0] + block - 1) / block);

@@ -16,6 +16,8 @@
 /// Turns a script's scope graph into the model's input windows.
 namespace Fae {
     inline constexpr std::int64_t kPiecePad = 0, kPieceBos = 1, kPieceEos = 2, kPieceUnk = 3, kPieceMask = 4, kPieceSpecials = 5;
+    // Words fall back to letters and bytes, so the unknown row is free to separate lines.
+    inline constexpr std::int64_t kPieceSeparator = kPieceUnk;
     inline constexpr std::string_view kContinuation = "##";
     inline constexpr std::int64_t kScriptRoles = 9, kEngramReads = 4;
     inline constexpr std::int64_t kStructureFields = 22, kStructureBaseFields = 16, kStructureBuckets = 16, kStructureFineBuckets = 64;
@@ -60,6 +62,7 @@ namespace Fae {
         std::vector<std::int32_t> pieces, locals; // [tokens]; locals: index into `variables`, -1 = none
         std::vector<std::int8_t> kinds;           // [tokens] 0 first piece, 1 continuation, 2 string, 3 hidden
         std::vector<std::int32_t> scopes;         // [tokens] function or block id, empty without scope rotation
+        std::vector<std::int32_t> functions;      // [tokens] innermost function, empty without function_read
         // Per scope id, cos then sin of each plane; one copy shared by the script's windows.
         std::shared_ptr<const std::vector<float>> scope_angles;
         std::vector<std::uint8_t> structure, flow;

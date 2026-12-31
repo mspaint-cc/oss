@@ -42,6 +42,8 @@ namespace Ct {
         const std::vector<float> &Data() const;
 
         Tensor Reshape(const Shape &shape) const;
+        /// Swaps `axis` with the one after it.
+        Tensor Transpose(std::int64_t axis, std::int64_t next) const;
         Tensor Narrow(std::int64_t axis, std::int64_t start, std::int64_t length) const;
         static Tensor Concat(const std::vector<Tensor> &tensors, std::int64_t axis);
 

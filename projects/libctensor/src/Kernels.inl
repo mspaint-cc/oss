@@ -90,10 +90,12 @@ CT_KERNEL(ct_softmax) {
 }
 
 // out[r, c] = sum_k a[r * ar + k * ak] * b[c * bc + k * bk], 16 columns per item.
-// n: rows, columns, terms, ar, ak, bc, bk.
+// n: rows, columns, terms, ar, ak, bc, bk, rows per batch (0: one batch), a step and b step between batches.
 CT_KERNEL(ct_matmul) {
     const int columns = p.n[1], terms = p.n[2], ar = p.n[3], ak = p.n[4], bc = p.n[5], bk = p.n[6];
     const int chunks = (columns + 15) / 16, row = i / chunks, first = (i % chunks) * 16;
+    const int per = p.n[7] > 0 ? p.n[7] : p.n[0], batch = row / per;
+    const float *left_rows = a + batch * p.n[8] + row % per * ar, *right = b + batch * p.n[9];
     const int count = columns - first < 16 ? columns - first : 16;
     float total[16];
     for (int j = 0; j < 16; ++j) {
@@ -104,15 +106,15 @@ CT_KERNEL(ct_matmul) {
             float sum = 0.0f;
             for (int k = 0; k < terms; ++k) {
                 CT_REASSOCIATE
-                sum += a[row * ar + k * ak] * b[(first + j) * bc + k];
+                sum += left_rows[k * ak] * right[(first + j) * bc + k];
             }
             total[j] = sum;
         }
     } else {
         for (int k = 0; k < terms; ++k) {
-            const float left = a[row * ar + k * ak];
+            const float left = left_rows[k * ak];
             for (int j = 0; j < count; ++j) {
-                total[j] += left * b[(first + j) * bc + k * bk];
+                total[j] += left * right[(first + j) * bc + k * bk];
             }
         }
     }

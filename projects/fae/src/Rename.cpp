@@ -123,7 +123,8 @@ namespace Fae {
 
     Renaming RenameScript(const Model &model, const std::string &code, std::int64_t beam, const Selection &selection) {
         const std::vector<LexToken> tokens = LexLuau(code);
-        DocumentGraph graph = ExtractGraph(tokens);
+        const bool relations = model.Settings().Get("cards") > 0;
+        DocumentGraph graph = ExtractGraph(tokens, 0.0, 0, nullptr, relations);
         std::vector<std::int64_t> kept, shown;
         for (std::size_t id = 0; id < graph.variables.size(); ++id) {
             const std::string &name = graph.variables[id].name;
@@ -135,7 +136,7 @@ namespace Fae {
             }
         }
         if (!shown.empty()) {
-            graph = ExtractGraph(tokens, 0.0, 0, &shown);
+            graph = ExtractGraph(tokens, 0.0, 0, &shown, relations);
         }
         // Only locals with a target are decoded, and `anon_N` / `__x` come out of extraction without one.
         for (GraphVariable &variable : graph.variables) {

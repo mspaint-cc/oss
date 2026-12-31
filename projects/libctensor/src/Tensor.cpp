@@ -247,6 +247,25 @@ namespace Ct {
         return params;
     }
 
+    Tensor Tensor::Transpose(std::int64_t axis, std::int64_t next) const {
+        Require(axis >= 0 && next == axis + 1 && next < Dim(), "Ct: Transpose swaps neighbouring axes");
+        const std::int64_t outer = Product(shape_, 0, axis), first = Size(axis), second = Size(next), inner = Product(shape_, next + 1, Dim());
+        std::vector<std::int64_t> ids;
+        ids.reserve(static_cast<std::size_t>(outer * first * second));
+        for (std::int64_t block = 0; block < outer; ++block) {
+            for (std::int64_t to = 0; to < second; ++to) {
+                for (std::int64_t from = 0; from < first; ++from) {
+                    ids.push_back((block * first + from) * second + to);
+                }
+            }
+        }
+        RowIndex index = RowIndex::Prepare(ids, outer * first * second);
+        index.Upload(device_);
+        Shape shape = shape_;
+        std::swap(shape[static_cast<std::size_t>(axis)], shape[static_cast<std::size_t>(next)]);
+        return Reshape({outer * first * second, inner}).GatherRows(index).Reshape(shape);
+    }
+
     Tensor Tensor::Narrow(std::int64_t axis, std::int64_t start, std::int64_t length) const {
         Require(axis >= 0 && axis < Dim() && start >= 0 && length >= 0 && start + length <= Size(axis), "Ct: narrow out of range");
         Shape shape = shape_;
@@ -361,11 +380,11 @@ namespace Ct {
     // a[r * ar + k * ak] against b[c * bc + k * bk] into {rows, columns}, reported as `shape`.
     static Tensor Contract(
         const Tensor &a, std::int64_t ar, std::int64_t ak, const Tensor &b, std::int64_t bc, std::int64_t bk, std::int64_t rows, std::int64_t columns,
-        std::int64_t terms, const Shape &shape
+        std::int64_t terms, const Shape &shape, std::int64_t per = 0, std::int64_t a_step = 0, std::int64_t b_step = 0
     ) {
         Params params;
         std::int32_t at = 0;
-        for (const std::int64_t value : {rows, columns, terms, ar, ak, bc, bk}) {
+        for (const std::int64_t value : {rows, columns, terms, ar, ak, bc, bk, per, a_step, b_step}) {
             params.n[at++] = static_cast<std::int32_t>(value);
         }
         Tensor out = Operation::Make(shape, a.GetDevice());
@@ -374,14 +393,19 @@ namespace Ct {
     }
 
     Tensor Tensor::MatMul(const Tensor &other) const {
-        Require(
-            Dim() >= 2 && other.Dim() >= 2 && Size(Dim() - 1) == other.Size(other.Dim() - 2) && Product(other.shape_, 0, other.Dim() - 2) == 1,
-            "Ct: MatMul shapes do not agree"
-        );
+        Require(Dim() >= 2 && other.Dim() >= 2 && Size(Dim() - 1) == other.Size(other.Dim() - 2), "Ct: MatMul shapes do not agree");
         const std::int64_t terms = Size(Dim() - 1), columns = other.Size(other.Dim() - 1);
+        // One matrix on the right serves every row; otherwise the two sides pair up batch by batch.
+        const bool batched = Product(other.shape_, 0, other.Dim() - 2) != 1;
+        Require(!batched || (Dim() == other.Dim() && std::equal(shape_.begin(), shape_.end() - 2, other.shape_.begin())), "Ct: MatMul batches differ");
         Shape shape = shape_;
         shape.back() = columns;
-        return Contract(*this, terms, 1, other, 1, columns, Product(shape_, 0, Dim() - 1), columns, terms, shape);
+        const std::int64_t rows = Product(shape_, 0, Dim() - 1);
+        if (!batched) {
+            return Contract(*this, terms, 1, other, 1, columns, rows, columns, terms, shape);
+        }
+        const std::int64_t per = Size(Dim() - 2);
+        return Contract(*this, terms, 1, other, 1, columns, rows, columns, terms, shape, per, per * terms, terms * columns);
     }
 
     Tensor Tensor::MatMulTransposed(const Tensor &other) const {
@@ -394,11 +418,11 @@ namespace Ct {
 
     Tensor Tensor::TransposedMatMul(const Tensor &other) const {
         Require(
-            Dim() == 3 && other.Dim() == 3 && Size(0) == 1 && other.Size(0) == 1 && Size(1) == other.Size(1),
-            "Ct: TransposedMatMul expects {1, k, m} and {1, k, n}"
+            Dim() == 3 && other.Dim() == 3 && Size(0) == other.Size(0) && Size(1) == other.Size(1),
+            "Ct: TransposedMatMul expects {b, k, m} and {b, k, n}"
         );
-        const std::int64_t rows = Size(2), terms = Size(1), columns = other.Size(2);
-        return Contract(*this, 1, rows, other, 1, columns, rows, columns, terms, {1, rows, columns});
+        const std::int64_t batch = Size(0), terms = Size(1), m = Size(2), columns = other.Size(2);
+        return Contract(*this, 1, m, other, 1, columns, batch * m, columns, terms, {batch, m, columns}, m, terms * m, terms * columns);
     }
 
     Tensor Tensor::Linear(const Tensor &weight, const Tensor &bias) const {

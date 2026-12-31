@@ -201,14 +201,20 @@ template <int N> static inline void Dots(const float *a, const float *b, int ste
 
 static constexpr int kMatRows = 48; // rows that share one packed panel
 
-// One unit is up to kMatRows rows of a 16-column chunk.
+// One unit is up to kMatRows rows of one batch in a 16-column chunk.
 CT_RANGE(MatMul) {
     const int rows = p.n[0], columns = p.n[1], terms = p.n[2], ar = p.n[3], ak = p.n[4], bc = p.n[5], bk = p.n[6];
     const int chunks = (columns + 15) / 16;
+    const int per = p.n[7] > 0 ? p.n[7] : rows, blocks = (per + kMatRows - 1) / kMatRows;
+    const float *const a_first = a, *const b_first = b;
+    float *const out_first = out;
     static thread_local std::vector<float> packed;
     for (std::int32_t unit = first; unit < last; ++unit) {
-        const int top = unit / chunks * kMatRows, left = unit % chunks * 16;
-        const int height = rows - top < kMatRows ? rows - top : kMatRows;
+        const int batch = unit / chunks / blocks, top = unit / chunks % blocks * kMatRows, left = unit % chunks * 16;
+        const int height = per - top < kMatRows ? per - top : kMatRows;
+        a = a_first + static_cast<std::size_t>(batch) * p.n[8];
+        b = b_first + static_cast<std::size_t>(batch) * p.n[9];
+        out = out_first + static_cast<std::size_t>(batch) * per * columns;
         const int width = columns - left < 16 ? columns - left : 16;
         if (height < 4 && bk == 1 && ak == 1) {
             for (int r = 0; r < height; ++r) {

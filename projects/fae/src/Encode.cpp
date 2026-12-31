@@ -403,6 +403,74 @@ namespace Fae {
         return flow;
     }
 
+    // Evidence card lines, `relation words...`, most telling first; only relations the declaring line cannot show.
+    static std::vector<std::pair<std::string, std::string>> CardLines(const std::vector<std::string> &features, std::size_t limit) {
+        static constexpr std::string_view kOrder[] = {"param_arg", "fn", "callee_", "cb", "link_"};
+        static const std::unordered_set<std::string_view> silent{"fn_arity",        "fn_ret",       "fn_kw",        "fn_op",
+                                                                 "callee_fn_arity", "callee_fn_kw", "callee_fn_ret", "callee_fn_op"};
+        std::vector<std::pair<std::string, std::string>> lines;
+        for (const std::string_view prefix : kOrder) {
+            // A relation's whole names (`=`) when it has them, else its parts (`:`) joined.
+            std::vector<std::pair<std::string, std::string>> whole, parts;
+            for (const std::string &feature : features) {
+                const std::size_t split = feature.find_first_of(":=");
+                if (split == std::string::npos || !feature.starts_with(prefix)) {
+                    continue;
+                }
+                const std::string relation = feature.substr(0, split), value = feature.substr(split + 1);
+                if (silent.contains(relation) || value.starts_with('#')) {
+                    continue;
+                }
+                if (feature[split] == '=') {
+                    whole.emplace_back(relation, value);
+                    continue;
+                }
+                const auto same = std::ranges::find(parts, relation, &std::pair<std::string, std::string>::first);
+                if (same == parts.end()) {
+                    parts.emplace_back(relation, value);
+                } else {
+                    same->second += ' ' + value;
+                }
+            }
+            for (const auto &line : parts) {
+                if (std::ranges::find(whole, line.first, &std::pair<std::string, std::string>::first) == whole.end()) {
+                    whole.push_back(line);
+                }
+            }
+            for (const auto &line : whole) {
+                // Two call sites passing the same name say it once.
+                if (std::ranges::find(lines, line) == lines.end()) {
+                    lines.push_back(line);
+                }
+            }
+        }
+        lines.resize(std::min(lines.size(), limit));
+        return lines;
+    }
+
+    // Which symbols the input shows. View 1 drops filler; view 2 also drops lines with no local and no control flow.
+    static std::vector<char> View(const DocumentGraph &graph, std::int64_t view) {
+        std::vector<char> shown(graph.sequence.size(), 1);
+        if (view > 1) {
+            static const std::unordered_set<std::string> block_words{"if",     "for",  "while", "function", "repeat", "else",
+                                                                    "elseif", "end",  "until", "return",   "break",  "continue"};
+            for (std::size_t first = 0, end = 0; first < graph.sequence.size(); first = end) {
+                bool keep = false;
+                for (end = first; end < graph.sequence.size() && graph.sequence_line[end] == graph.sequence_line[first]; ++end) {
+                    keep = keep || graph.sequence_variable[end] >= 0 || block_words.contains(graph.sequence[end]);
+                }
+                std::fill(shown.begin() + static_cast<std::ptrdiff_t>(first), shown.begin() + static_cast<std::ptrdiff_t>(end), keep);
+            }
+        }
+        for (std::size_t at = 0; view > 0 && at < graph.sequence.size(); ++at) {
+            const std::string &symbol = graph.sequence[at];
+            const bool filler = symbol == "local" || symbol == "then" || symbol == "do" || symbol == "," || symbol == ")" || symbol == "]" ||
+                                symbol == "}" || (view > 2 && (symbol == "end" || symbol == "(" || symbol == "[" || symbol == "{" || symbol == "."));
+            shown[at] = shown[at] && !filler;
+        }
+        return shown;
+    }
+
     static Local DescribeLocal(const DocumentGraph &graph, std::int32_t id, bool owned, const Vocab &vocab, const Config &config) {
         const GraphVariable &variable = graph.variables[static_cast<std::size_t>(id)];
         Local local{id, owned && !variable.target.empty(), {}, {}};
@@ -444,9 +512,55 @@ namespace Fae {
         Sample document;
         std::vector<std::uint64_t> engram_keys; // [symbols]
         std::vector<std::size_t> token_symbol; // [tokens] the symbol each piece spells
+        const std::int64_t view = config.Get("view"), cards = config.Get("cards");
+        const std::vector<char> in_view = View(graph, view);
+        std::int32_t last_line = -1;
+        std::vector<char> carded(variables, 0);
+        std::vector<std::int32_t> pending; // locals first met on the current line
+        // Each pending local's card follows its line, reading as part of the line's last symbol.
+        const auto deal_cards = [&](std::size_t symbol) {
+            const auto push = [&](std::int64_t piece, std::int8_t kind, std::int32_t owner) {
+                document.pieces.push_back(static_cast<std::int32_t>(piece));
+                document.kinds.push_back(kind);
+                document.locals.push_back(owner);
+                token_symbol.push_back(symbol);
+            };
+            const auto words = [&](std::string_view text, std::int32_t owner) {
+                for (std::size_t begin = 0; begin < text.size();) {
+                    std::size_t end = begin;
+                    while (end < text.size() && std::isalnum(static_cast<unsigned char>(text[end]))) {
+                        ++end;
+                    }
+                    if (end == begin) {
+                        ++begin;
+                        continue;
+                    }
+                    std::vector<std::int64_t> rows;
+                    for (const std::string &word : SymbolPieces(std::string(text.substr(begin, end - begin)), "")) {
+                        const std::vector<std::int64_t> spelled = vocab.Encode(word);
+                        rows.insert(rows.end(), spelled.begin(), spelled.end());
+                    }
+                    for (std::size_t piece = 0; piece < rows.size(); ++piece) {
+                        push(rows[piece], static_cast<std::int8_t>(piece == 0 ? 0 : 1), owner);
+                    }
+                    begin = end;
+                }
+            };
+            for (const std::int32_t owner : pending) {
+                for (const auto &[relation, value] : CardLines(graph.variables[static_cast<std::size_t>(owner)].features, static_cast<std::size_t>(cards))) {
+                    push(kPieceSeparator, 0, -1);
+                    words(relation, -1);
+                    words(value, owner); // the local's pooled uses read its evidence
+                }
+            }
+            pending.clear();
+        };
         for (std::size_t at = 0; at < symbols; ++at) {
             const std::string &symbol = graph.sequence[at];
             const std::int32_t local = graph.sequence_variable[at];
+            if (!pending.empty() && graph.sequence_line[at] != last_line) {
+                deal_cards(at - 1);
+            }
             if (keyed) {
                 const bool syntax = !symbol.empty() && symbol != "\"" &&
                                     (IsScriptKeyword(symbol) || !(std::isalnum(static_cast<unsigned char>(symbol[0])) || symbol[0] == '_'));
@@ -463,6 +577,17 @@ namespace Fae {
                 document.locals.push_back(owner);
                 token_symbol.push_back(at);
             };
+            if (!in_view[at]) {
+                continue;
+            }
+            if (cards > 0 && local >= 0 && symbol == "$" && !carded[static_cast<std::size_t>(local)]) {
+                carded[static_cast<std::size_t>(local)] = 1;
+                pending.push_back(local);
+            }
+            if (config.Get("line_separator") > 0 && last_line >= 0 && graph.sequence_line[at] != last_line) {
+                push(kPieceSeparator, 0, -1);
+            }
+            last_line = graph.sequence_line[at];
             // "$" marks a hidden local; a local that kept its name reads like any other symbol.
             if (local >= 0 && symbol == "$") {
                 push(kPieceMask, 3, local);
@@ -479,7 +604,14 @@ namespace Fae {
                 push(rows[piece], static_cast<std::int8_t>(string ? 2 : piece == 0 ? 0 : 1), -1);
             }
         }
+        if (symbols > 0) {
+            deal_cards(symbols - 1);
+        }
+        const bool functioned = config.Get("function_read") > 0 && graph.sequence_scope.size() == symbols;
         for (const std::size_t symbol : token_symbol) {
+            if (functioned) {
+                document.functions.push_back(graph.sequence_scope[symbol]);
+            }
             if (!structure.empty()) {
                 const auto begin = structure.begin() + static_cast<std::ptrdiff_t>(symbol * kStructureFields);
                 document.structure.insert(document.structure.end(), begin, begin + kStructureFields);
@@ -535,6 +667,7 @@ namespace Fae {
             slice(document.pieces, 1, part.pieces);
             slice(document.kinds, 1, part.kinds);
             slice(document.scopes, 1, part.scopes);
+            slice(document.functions, 1, part.functions);
             slice(document.structure, kStructureFields, part.structure);
             slice(document.flow, kFlowFields, part.flow);
             slice(document.engram_symbol, 1, part.engram_symbol);

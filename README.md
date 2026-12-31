@@ -48,7 +48,7 @@ its name is in the Package step of [build.yml](.github/workflows/build.yml).
 ## Fae
 
 ```sh
-fae rename --model fae-2.snm --file script.luau [--device cpu|hip|cuda|metal] [--min-confidence 0.9] [--json]
+fae rename --model fae-3.snm --file script.luau [--device cpu|hip|cuda|metal] [--min-confidence 0.9] [--json]
 ```
 
 Checkpoints are not part of this repository. To run the checkpoint test, set `FAE_MODEL` to one.

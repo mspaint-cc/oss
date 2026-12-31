@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <map>
@@ -21,12 +22,52 @@ namespace Fae {
     static constexpr float kMasked = -1.0e4f;
     static constexpr std::int64_t kRunawaySteps = 256; // beam stop for a name that never emits EOS
     static constexpr std::int64_t kDecoderWindow = 16; // prefix rows a decoder step attends, itself included
-    static constexpr float kDecoderPartRms = 0.075f, kDecoderSumRms = 0.13f, kDecoderSizeStep = 8.0f;
+    // Fae-1 and Fae-2 predate these: their checkpoints set neither "view" nor "function_read" and keep the old sizes.
+    static constexpr float kDecoderPartRms = 1.0f, kDecoderSumRms = 1.0f;
+    static constexpr float kLegacyPartRms = 0.075f, kLegacySumRms = 0.13f, kDecoderSizeStep = 8.0f;
+    static constexpr float kGainScale = 16.0f; // learned log gains are stored this much smaller
+    static constexpr std::int64_t kStructurePairs = 4;
 
     // Writers into the residual stream; a later loop pass reads each kind of the previous pass separately.
     enum Kind : std::size_t { kIn, kTap, kConv, kAttention, kMlp, kStack, kKinds };
 
     static std::string Join(const std::string &head, const std::string &tail) { return head + "." + tail; }
+
+    // structure_pairs: the two structure fields a pair row joins and how many values of each it tells apart. A local
+    // pair is read only where the word is a local (first code nonzero).
+    struct StructurePair {
+        std::size_t first, second;
+        std::int64_t firsts, seconds;
+        bool local;
+    };
+    static constexpr std::array<StructurePair, kStructurePairs> kStructurePairKeys{{
+        {13, 12, 16, 12, false}, // role before, role after
+        {19, 20, 9, 10, true},   // declaration kind, initializer
+        {4, 5, 16, 16, true},    // which use, of how many
+        {1, 15, 8, 8, false},    // function depth, loop depth
+    }};
+
+    // Rows of the fine structure table that no field's code reaches, in table order; the pairs live in them.
+    static const std::vector<std::int64_t> &UnreachableStructureRows() {
+        static const std::vector<std::int64_t> rows = [] {
+            constexpr std::array<std::int64_t, kStructureFields> codes{48, 48, 48, 48, 48, 48, 48, 48, 2,  48, 48,
+                                                                       48, 12, 16, 48, 48, 16, 12, 16, 9,  10, 64};
+            std::vector<std::int64_t> free;
+            for (std::int64_t field = 0; field < kStructureFields; ++field) {
+                for (std::int64_t code = codes[static_cast<std::size_t>(field)]; code < kStructureFineBuckets; ++code) {
+                    free.push_back(field * kStructureFineBuckets + code);
+                }
+            }
+            return free;
+        }();
+        return rows;
+    }
+
+    // Each block's row summed over the blocks of the group it reads: `member` [1, groups, blocks], `reader` [1, blocks, groups].
+    static Tensor OverGroup(const Tensor &member, const Tensor &reader, const Tensor &rows) {
+        const std::int64_t blocks = rows.Size(0), width = rows.Size(1);
+        return reader.MatMul(member.MatMul(rows.Reshape({1, blocks, width}))).Reshape({blocks, width});
+    }
 
     // Tensors by name, moved to the device as they are taken.
     class Weights {
@@ -93,6 +134,7 @@ namespace Fae {
         std::string name;
         Tensor attention_gain, mlp_gain, query, key, value, output, up, down;
         Tensor tap_gain, tap_pool, tap_feature, feature_select, conv_gain, conv, feature_map, scope_mix, rope_mix, tap_mix;
+        Tensor temperature, function_gain;
         Tensor writes[kKinds]; // write_norm scales, per writer
         std::vector<Stack> stacks;
     };
@@ -114,7 +156,9 @@ namespace Fae {
     };
 
     struct Batch {
-        std::int64_t tokens = 0, locals = 0;
+        std::int64_t tokens = 0, locals = 0, length = 0;
+        Tensor near, function_member, function_reader, in_function;
+        std::vector<std::int64_t> local_identity; // per local, its row of `identities`
         Ct::RowIndex pieces, kinds, identities, roles, structure, flow, engram, token_locals, scope_rows, copy_map, first_uses, background_rows, use_offsets;
         Tensor structure_weights, flow_weights, engram_weights, token_weights, scope_table, window_mask, key_keep, cross_mask;
         Groups occurrences, features, copy_pieces, background;
@@ -126,6 +170,7 @@ namespace Fae {
         Ct::RowIndex self_local, self_previous, self_position, self_keys, self_row, anchor_kind, anchor_gate, anchor_step;
         std::vector<Ct::RowIndex> before;
         std::vector<Tensor> before_keep;
+        Ct::RowIndex self_identity;
         Tensor self_mask, anchor_rows, anchor_cols;
     };
 
@@ -161,6 +206,9 @@ namespace Fae {
         std::vector<DecoderBlock> looped_blocks, out_blocks;
 
         Tensor vocab_mask, head_blocks, stacked_blocks, eye, rope_cos, rope_sin;
+        Tensor output_pieces, decoder_output_map, decoder_identity_gain;
+        std::vector<Tensor> decoder_loop_gate; // per later decoder pass
+        bool legacy = true;
 
         void Build(Weights &weights);
         Groups Group(const std::vector<std::vector<std::int64_t>> &lists, const std::vector<std::int64_t> &fallback, std::int64_t rows) const;
@@ -206,6 +254,21 @@ namespace Fae {
             "block",
             "block_scopes",
             "canvas_rounds",
+            "cards",
+            "decoder_identity",
+            "decoder_loop",
+            "decoder_output_map",
+            "drop_attn",
+            "drop_tap",
+            "function_read",
+            "global_temperature",
+            "kind_residual",
+            "line_separator",
+            "mlm_copy",
+            "output_table",
+            "structure_pairs",
+            "view",
+            "window_locals",
             "canvas_sections",
             "canvas_separable",
             "canvas_width",
@@ -303,6 +366,7 @@ namespace Fae {
                 throw std::runtime_error(std::string("checkpoint needs unsupported architecture: ") + required + " is not 1");
             }
         }
+        config.values["legacy_forms"] = !stored.contains("function_read") && !stored.contains("view");
         return config;
     }
 
@@ -311,6 +375,7 @@ namespace Fae {
         const std::int64_t passes = config.Get("loop_passes", 1), first = config.Get("loop_first"), last = config.Get("loop_last");
         const bool looped = passes > 1;
         const bool roled = config.Get("role_shift") > 0;
+        legacy = config.Get("legacy_forms") > 0;
 
         pieces = weights.Take("pieces");
         identities = weights.Take("identities");
@@ -327,7 +392,8 @@ namespace Fae {
                     }
                 }
             }
-            kinds = Tensor::FromData({rows, width}, std::move(values), device);
+            const Tensor fixed = Tensor::FromData({rows, width}, std::move(values), device);
+            kinds = config.Get("kind_residual") > 0 ? fixed + kinds : fixed;
         } else if (roled) {
             roles = weights.Take("roles");
         }
@@ -385,14 +451,27 @@ namespace Fae {
                 return tensor;
             };
             layer.global = at == 0 || (config.Get("global_last") > 0 && at == count - 1) || (config.Get("global_at") > 0 && at == config.Get("global_at"));
-            layer.attention_gain = gain("attention_gain");
+            // A dropped sub-block has no weights, but the checkpoint still lists its gain's shifts.
+            const auto dropped = [&](const char *part) {
+                weights.Find(Join(layer.name, part));
+                weights.Find(Join(layer.name, part) + ".shift");
+                weights.Find(Join(layer.name, part) + ".role");
+            };
+            if (config.Get("drop_attn") >> at & 1) {
+                dropped("attention_gain");
+            } else {
+                layer.attention_gain = gain("attention_gain");
+                layer.query = take("query");
+                layer.key = take("key");
+                layer.value = take("value");
+                layer.output = take("output");
+            }
             layer.mlp_gain = gain("mlp_gain");
-            layer.query = take("query");
-            layer.key = take("key");
-            layer.value = take("value");
-            layer.output = take("output");
             layer.up = take("up");
             layer.down = take("down");
+            if (config.Get("drop_tap") >> at & 1) {
+                dropped("tap_gain");
+            }
             layer.tap_pool = find("tap_pool");
             if (layer.tap_pool.Defined()) {
                 layer.tap_gain = gain("tap_gain");
@@ -404,6 +483,8 @@ namespace Fae {
                 layer.conv_gain = gain("conv_gain");
             }
             layer.feature_map = find("feature_map");
+            layer.temperature = find("temperature");
+            layer.function_gain = find("function_gain");
             layer.scope_mix = weights.Find("scope_mix." + layer.name);
             layer.rope_mix = weights.Find("rope_mix." + layer.name);
             layer.tap_mix = find("tap_mix");
@@ -510,6 +591,27 @@ namespace Fae {
             summary_turns = Tensor::FromData({context, width}, std::move(turns), device);
         }
 
+        if (config.Get("output_table") > 0) {
+            output_pieces = weights.Take("output_pieces");
+        }
+        if (config.Get("decoder_output_map") > 0) {
+            decoder_output_map = weights.Take("decoder_output_map");
+        }
+        if (config.Get("decoder_identity") > 0) {
+            decoder_identity_gain = weights.Take("decoder_input.identity.gain");
+            weights.Find("decoder_input.identity.gain.shift");
+            weights.Find("decoder_input.identity.gain.role");
+        }
+        for (std::int64_t pass = 1; config.Get("decoder_loop") > 0 && pass < config.Get("decoder_passes", 1); ++pass) {
+            decoder_loop_gate.push_back(weights.Take("decoder.loop" + std::to_string(pass) + ".gate"));
+        }
+        if (config.Get("mlm_copy") > 0) {
+            // Read by pretraining only.
+            for (const char *part : {"query", "key", "sink", "gate"}) {
+                weights.Find(std::string("mlm_copy.") + part);
+            }
+        }
+
         step_positions = weights.Take("step_positions");
         decoder_gain = weights.Take("decoder_gain");
         shifted("decoder_gain", false);
@@ -559,7 +661,8 @@ namespace Fae {
         for (std::int64_t back = 0; back < config.Get("decoder_conv"); ++back) {
             decoder_conv.push_back(weights.Take("decoder_conv." + std::to_string(back)));
         }
-        if (!decoder_conv.empty()) {
+        // Negative: the norm after the convolution without the convolution.
+        if (config.Get("decoder_conv") != 0) {
             decoder_conv_gain = weights.Take("decoder_conv.gain");
             weights.Find("decoder_conv.gain.shift");
             weights.Find("decoder_conv.gain.role");
@@ -589,7 +692,7 @@ namespace Fae {
         vocab_mask = Tensor::FromData({1, vocabulary}, std::move(mask), device);
         std::vector<float> same_head(static_cast<std::size_t>(width * width), 0.0f), identity(same_head.size(), 0.0f);
         for (std::int64_t row = 0; row < width; ++row) {
-            identity[static_cast<std::size_t>(row * width + row)] = 1.0f;
+            identity[static_cast<std::size_t>(row * width + row)] = legacy ? 1.0f : 0.0f;
             for (std::int64_t column = row / head * head; column < (row / head + 1) * head; ++column) {
                 same_head[static_cast<std::size_t>(row * width + column)] = 1.0f;
             }
@@ -741,6 +844,7 @@ namespace Fae {
         const std::int64_t tokens = std::min(context, (std::max<std::int64_t>(length, 1) + block - 1) / block * block);
         const auto size = static_cast<std::size_t>(tokens);
         batch.tokens = tokens;
+        batch.length = length;
         batch.locals = static_cast<std::int64_t>(sample.variables.size());
 
         const auto rows = [&](const std::vector<std::int64_t> &ids, std::int64_t many) {
@@ -783,6 +887,66 @@ namespace Fae {
         if (!piece_roles.empty()) {
             batch.roles = rows(role, kScriptRoles);
         }
+        batch.local_identity.assign(sample.variables.size(), 0);
+        for (std::size_t at = 0; at < size; ++at) {
+            if (token_weight[at] > 0.0f) {
+                batch.local_identity[static_cast<std::size_t>(token_local[at])] = identity[at];
+            }
+        }
+        // window_locals: window attention reads and writes only within a block of some local's use.
+        std::vector<float> near(size, config.Get("window_locals") > 0 ? 0.0f : 1.0f);
+        for (std::int64_t key = 0; config.Get("window_locals") > 0 && key < tokens; ++key) {
+            if (token_weight[static_cast<std::size_t>(key)] > 0.0f) {
+                for (std::int64_t at = std::max<std::int64_t>(0, key - block); at < std::min(tokens, key + block + 1); ++at) {
+                    near[static_cast<std::size_t>(at)] = 1.0f;
+                }
+            }
+        }
+        if (config.Get("window_locals") > 0) {
+            batch.near = Tensor::FromData({tokens, 1}, std::vector<float>(near), device);
+        }
+        // function_read: each block reads the function opened latest among its tokens, as a whole.
+        if (config.Get("function_read") > 0) {
+            std::map<std::int32_t, std::pair<std::int64_t, std::int64_t>> spans; // function -> first, last token
+            for (std::int64_t at = 0; at < static_cast<std::int64_t>(sample.functions.size()) && at < tokens; ++at) {
+                if (const std::int32_t function = sample.functions[static_cast<std::size_t>(at)]; function > 0) {
+                    spans.try_emplace(function, at, at).first->second.second = at;
+                }
+            }
+            if (!spans.empty() && tokens % block == 0) {
+                const std::int64_t chunks = tokens / block, many = static_cast<std::int64_t>(spans.size());
+                std::vector<float> member(static_cast<std::size_t>(many * chunks), 0.0f), reader(static_cast<std::size_t>(chunks * many), 0.0f), inside(size, 0.0f);
+                std::map<std::int32_t, std::int64_t> order;
+                for (const auto &[function, span] : spans) {
+                    const auto index = static_cast<std::int64_t>(order.size());
+                    order[function] = index;
+                    for (std::int64_t chunk = span.first / block; chunk <= span.second / block; ++chunk) {
+                        member[static_cast<std::size_t>(index * chunks + chunk)] = 1.0f;
+                    }
+                }
+                for (std::int64_t chunk = 0; chunk < chunks; ++chunk) {
+                    std::int32_t read = 0;
+                    std::int64_t opened = -1;
+                    for (std::int64_t at = chunk * block; at < (chunk + 1) * block; ++at) {
+                        const std::int32_t function = static_cast<std::size_t>(at) < sample.functions.size() ? sample.functions[static_cast<std::size_t>(at)] : 0;
+                        if (function > 0 && spans.at(function).first > opened) {
+                            opened = spans.at(function).first;
+                            read = function;
+                        }
+                    }
+                    if (read <= 0) {
+                        continue;
+                    }
+                    reader[static_cast<std::size_t>(chunk * many + order.at(read))] = 1.0f;
+                    for (std::int64_t at = chunk * block; at < (chunk + 1) * block && static_cast<std::size_t>(at) < sample.functions.size(); ++at) {
+                        inside[static_cast<std::size_t>(at)] = sample.functions[static_cast<std::size_t>(at)] == read ? 1.0f : 0.0f;
+                    }
+                }
+                batch.function_member = Tensor::FromData({1, many, chunks}, std::move(member), device);
+                batch.function_reader = Tensor::FromData({1, chunks, many}, std::move(reader), device);
+                batch.in_function = Tensor::FromData({tokens, 1}, std::move(inside), device);
+            }
+        }
         batch.token_locals = rows(token_local, std::max<std::int64_t>(batch.locals, 1));
         batch.token_weights = Tensor::FromData({tokens, 1, 1}, std::move(token_weight), device);
 
@@ -792,24 +956,43 @@ namespace Fae {
             const std::int64_t buckets = fine ? kStructureFineBuckets : kStructureBuckets;
             // Summed rows are scaled so a wider table neither outweighs the other inputs nor collects a larger gradient.
             const float scale = fine ? 1.0f / std::sqrt(static_cast<float>(kStructureFields)) : 1.0f;
-            std::vector<std::int64_t> ids(size * kStructureFields);
+            const std::int64_t pairs = config.Get("structure_pairs") > 0 ? kStructurePairs : 0, entries = kStructureFields + pairs;
+            std::vector<std::int64_t> ids(size * static_cast<std::size_t>(entries), 0);
             std::vector<float> weights(ids.size(), 0.0f);
-            for (std::size_t at = 0; at < ids.size(); ++at) {
-                const std::int64_t field = static_cast<std::int64_t>(at % kStructureFields);
-                ids[at] = field < fields ? field * buckets : 0;
-                weights[at] = field < fields ? scale : 0.0f;
-                if (field < fields && at < sample.structure.size()) {
-                    if (sample.structure[at] != kStructureAbsent) {
-                        ids[at] = field * buckets + sample.structure[at];
-                    } else if (field == 4) {
-                        ids[at] = fields * buckets; // the one field whose absence has a row of its own
-                    } else {
-                        weights[at] = 0.0f;
+            for (std::size_t token = 0; token < size; ++token) {
+                const std::size_t source = token * kStructureFields, first = token * static_cast<std::size_t>(entries);
+                for (std::int64_t field = 0; field < fields; ++field) {
+                    const std::size_t at = source + static_cast<std::size_t>(field), to = first + static_cast<std::size_t>(field);
+                    ids[to] = field * buckets;
+                    weights[to] = scale;
+                    if (at < sample.structure.size()) {
+                        if (sample.structure[at] != kStructureAbsent) {
+                            ids[to] = field * buckets + sample.structure[at];
+                        } else if (field == 4) {
+                            ids[to] = fields * buckets; // the one field whose absence has a row of its own
+                        } else {
+                            weights[to] = 0.0f;
+                        }
                     }
+                }
+                if (pairs == 0 || source + kStructureFields > sample.structure.size()) {
+                    continue;
+                }
+                std::int64_t base = 0;
+                for (std::size_t pair = 0; pair < kStructurePairKeys.size(); ++pair) {
+                    const StructurePair &key = kStructurePairKeys[pair];
+                    const std::uint8_t one = sample.structure[source + key.first], two = sample.structure[source + key.second];
+                    if (one != kStructureAbsent && two != kStructureAbsent && !(key.local && one == 0)) {
+                        const std::size_t to = first + kStructureFields + pair;
+                        const std::int64_t row = base + std::min<std::int64_t>(one, key.firsts - 1) * key.seconds + std::min<std::int64_t>(two, key.seconds - 1);
+                        ids[to] = UnreachableStructureRows().at(static_cast<std::size_t>(row));
+                        weights[to] = scale;
+                    }
+                    base += key.firsts * key.seconds;
                 }
             }
             batch.structure = rows(ids, structure_table.Size(0));
-            batch.structure_weights = Tensor::FromData({tokens, kStructureFields, 1}, std::move(weights), device);
+            batch.structure_weights = Tensor::FromData({tokens, entries, 1}, std::move(weights), device);
         }
         if (flow_table.Defined()) {
             std::vector<std::int64_t> ids(size * kFlowFields, 0);
@@ -916,8 +1099,8 @@ namespace Fae {
 
         std::vector<float> window;
         for (std::int64_t at = 0; at < heads; ++at) {
-            for (const float keep : key_keep) {
-                window.push_back(keep > 0.0f ? 0.0f : kMasked);
+            for (std::size_t key = 0; key < size; ++key) {
+                window.push_back(key_keep[key] > 0.0f && near[key] > 0.0f ? 0.0f : kMasked);
             }
         }
         batch.window_mask = Tensor::FromData({heads, tokens}, std::move(window), device);
@@ -1015,15 +1198,22 @@ namespace Fae {
                 query = Rope(query);
                 key = Rope(key);
             }
-            return query.WindowAttention(key, split(projected[2]), batch.window_mask, block, 1.0f / std::sqrt(static_cast<float>(head)))
-                .Reshape({tokens, width});
+            const Tensor read = query.WindowAttention(key, split(projected[2]), batch.window_mask, block, 1.0f / std::sqrt(static_cast<float>(head)))
+                                    .Reshape({tokens, width});
+            return batch.near.Defined() ? read * batch.near : read;
         }
         const auto whole = [&](const Tensor &rows) { return rows.Reshape({1, tokens, width}); };
         const auto feature = [&](const Tensor &rows) {
             if (!layer.feature_map.Defined()) {
                 return whole(rows).Sigmoid();
             }
-            return rows.Linear(layer.feature_map * head_blocks + eye, Tensor()).Reshape({1, tokens, heads, head}).Softmax(3).Reshape({1, tokens, width});
+            Tensor logits = rows.Linear(layer.feature_map * head_blocks + eye, Tensor());
+            if (layer.temperature.Defined()) {
+                // Sharper on longer scripts, measured against the model's context.
+                const float grown = std::log(static_cast<float>(batch.length) + 1.0f) / std::log(static_cast<float>(context) + 1.0f);
+                logits = logits * (layer.temperature * kGainScale).Exp().Reshape({1, width}) * grown;
+            }
+            return logits.Reshape({1, tokens, heads, head}).Softmax(3).Reshape({1, tokens, width});
         };
         const Tensor query = feature(projected[0]);
         const Tensor key = feature(projected[1]) * batch.key_keep;
@@ -1054,7 +1244,31 @@ namespace Fae {
         }
         const Tensor state = key_rows.TransposedMatMul(whole(projected[2])) * blocks;
         const Tensor denominator = (query * key.Sum(1, true)).MatMul(head_blocks) + 1e-6f;
-        return (query_rows.MatMul(state) / denominator).Reshape({tokens, width});
+        Tensor attended = (query_rows.MatMul(state) / denominator).Reshape({tokens, width});
+        if (!layer.function_gain.Defined() || !batch.function_member.Defined()) {
+            return attended;
+        }
+        // The same attention again over the enclosing function only. A block's summary is one [keys, head] matrix per
+        // head, so the sums over blocks carry no cross-head zeros.
+        const std::int64_t chunks = tokens / block;
+        const auto by_head = [&](const Tensor &rows) {
+            const std::int64_t copies = rows.Numel() / (tokens * width);
+            return rows.Reshape({tokens, copies, heads, head})
+                .Transpose(1, 2)
+                .Reshape({chunks, block, heads, copies * head})
+                .Transpose(1, 2)
+                .Reshape({chunks * heads, block, copies * head});
+        };
+        const std::int64_t features = key_rows.Numel() / tokens;
+        const Tensor chunk_state = by_head(key_rows).TransposedMatMul(by_head(whole(projected[2]))).Reshape({chunks, features * head});
+        const Tensor chunk_sums = key.Reshape({chunks, block, width}).Sum(1);
+        const Tensor own_state = OverGroup(batch.function_member, batch.function_reader, chunk_state).Reshape({chunks * heads, features / heads, head});
+        const Tensor own_sums = OverGroup(batch.function_member, batch.function_reader, chunk_sums).Reshape({chunks, 1, width});
+        const Tensor own_denominator = (query.Reshape({chunks, block, width}) * own_sums).MatMul(head_blocks) + 1e-6f;
+        const Tensor read = by_head(query_rows).MatMul(own_state).Reshape({chunks, heads, block, head}).Transpose(1, 2).Reshape({chunks, block, width});
+        const Tensor own = (read / own_denominator).Reshape({tokens, width});
+        const Tensor added = config.Get("function_read") > 1 ? own : own - attended;
+        return attended + added * batch.in_function * layer.function_gain.Reshape({1, width});
     }
 
     // Adds every sub-block of `layer` into the stream `x`; `tracked` also collects what each kind wrote.
@@ -1104,8 +1318,10 @@ namespace Fae {
         if (layer.conv.Defined()) {
             write(kConv, padded(layer.conv_gain, "conv_gain", "conv").SequenceConv(layer.conv).Reshape({batch.tokens, width}));
         }
-        const Tensor attended = Attention(layer, batch, site(gained(layer.attention_gain, "attention_gain"), "attention"));
-        write(kAttention, attended.Linear(layer.output, Tensor()));
+        if (layer.query.Defined()) {
+            const Tensor attended = Attention(layer, batch, site(gained(layer.attention_gain, "attention_gain"), "attention"));
+            write(kAttention, attended.Linear(layer.output, Tensor()));
+        }
         write(kMlp, site(gained(layer.mlp_gain, "mlp_gain"), "mlp").SwiGLUMlp(layer.up, layer.down, Tensor()));
         for (std::size_t at = 0; at < layer.stacks.size(); ++at) {
             const Stack &stack = layer.stacks[at];
@@ -1318,6 +1534,13 @@ namespace Fae {
         steps.self_position = index(row_position, max_parts + 1);
         steps.self_keys = index(keys, rows);
         steps.self_row = index(own, rows);
+        if (decoder_identity_gain.Defined()) {
+            std::vector<std::int64_t> identity;
+            for (const std::int64_t owner : row_local) {
+                identity.push_back(batch.local_identity[static_cast<std::size_t>(owner)]);
+            }
+            steps.self_identity = index(identity, identities.Size(0));
+        }
         steps.self_mask = Tensor::FromData({steps.count * heads, 1, kDecoderWindow}, std::move(mask), device);
         std::vector<std::int64_t> ancestor(static_cast<std::size_t>(rows));
         std::iota(ancestor.begin(), ancestor.end(), std::int64_t{0});
@@ -1367,21 +1590,24 @@ namespace Fae {
         const auto unit = [&](const Tensor &value) { return value.RmsNorm(Tensor::Zeros({width}, device), 1e-5f, 1.0f); };
         std::vector<Tensor> parts{states.GatherRows(steps.self_local), pieces.GatherRows(steps.self_previous), step_positions.GatherRows(steps.self_position)};
         for (std::size_t at = 0; at < decoder_part_gain.size(); ++at) {
-            parts[at] = parts[at].RmsNorm(decoder_part_gain[at], 1e-5f, 1.0f) * kDecoderPartRms;
+            parts[at] = parts[at].RmsNorm(decoder_part_gain[at], 1e-5f, 1.0f) * (legacy ? kLegacyPartRms : kDecoderPartRms);
         }
         // `rows` holds every prefix row, which the self-attention blocks read; `input` only each step's own.
         Tensor rows = parts[0] + parts[1] + parts[2];
+        if (decoder_identity_gain.Defined()) {
+            rows = rows + identities.GatherRows(steps.self_identity).RmsNorm(decoder_identity_gain, 1e-5f, 0.0f) * kDecoderPartRms;
+        }
         if (decoder_mix_up.Defined()) {
             rows = unit(rows).SwiGLUMlp(decoder_mix_up, decoder_mix_down, rows);
         }
-        if (!decoder_conv.empty()) {
+        if (decoder_conv_gain.Defined()) {
             const Tensor seen = unit(rows);
             for (std::size_t back = 0; back < decoder_conv.size(); ++back) {
                 rows = rows + (seen.GatherRows(steps.before[back]) * steps.before_keep[back]).Linear(decoder_conv[back], Tensor());
             }
-            rows = rows.RmsNorm(decoder_conv_gain, 1e-5f, 1.0f) * kDecoderSumRms;
+            rows = rows.RmsNorm(decoder_conv_gain, 1e-5f, 1.0f) * (legacy ? kLegacySumRms : kDecoderSumRms);
         }
-        if (decoder_size_gain.Defined()) {
+        if (legacy && decoder_size_gain.Defined()) {
             rows = rows * (decoder_size_gain * kDecoderSizeStep).Exp();
         }
         Tensor input = rows.GatherRows(steps.self_row);
@@ -1401,7 +1627,11 @@ namespace Fae {
                         .Linear(part.output, Tensor(), input);
             input = input.RmsNorm(part.mlp_norm, 1e-5f, 1.0f).SwiGLUMlp(part.up, part.down, input);
         };
+        const Tensor entry = input; // decoder_loop: every later pass reads it again
         for (std::int64_t pass = 0; pass < config.Get("decoder_passes", 1); ++pass) {
+            if (pass > 0 && !decoder_loop_gate.empty()) {
+                input = input + entry * decoder_loop_gate[static_cast<std::size_t>(pass - 1)].Reshape({1, width});
+            }
             if (!memory.empty()) {
                 input = NormShift(input, decoder_attention_gain, "decoder_attention_gain", nullptr)
                             .Linear(decoder_query, Tensor())
@@ -1415,7 +1645,8 @@ namespace Fae {
         std::ranges::for_each(out_blocks, attend);
         const Tensor state = NormShift(input, decoder_gain, "decoder_gain", nullptr).SwiGLUMlp(decoder_up, decoder_down, input);
         const Tensor normed = state.RmsNorm(state_gain, 1e-5f, 1.0f);
-        Tensor logits = normed.MatMulTransposed(pieces);
+        Tensor logits = (decoder_output_map.Defined() ? normed.MatMul(decoder_output_map) : normed)
+                            .MatMulTransposed(output_pieces.Defined() ? output_pieces : pieces);
         if (memory.size() > 3) {
             logits = logits + normed.Linear(copy_query, Tensor()).MatMulTransposed(memory[3]);
         }
